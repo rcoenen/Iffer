@@ -1,3 +1,11 @@
+/*
+ *  IfferConverter.swift
+ *
+ *  Top-level conversion pipeline: image file in → ILBM data out.
+ *  Orchestrates the three stages (decode → quantize → encode) and
+ *  stitches their progress callbacks into a single 0-to-1 range.
+ */
+
 import Foundation
 
 /// Top-level entry point for converting a standard image (PNG/JPEG) to Amiga ILBM format.

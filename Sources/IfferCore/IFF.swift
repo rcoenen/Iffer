@@ -1,3 +1,12 @@
+/*
+ *  IFF.swift
+ *
+ *  Low-level helpers for building IFF (Interchange File Format) files.
+ *  Provides makeChunk (type ID + length-prefixed payload with even-byte
+ *  padding) and makeFORM (the top-level FORM container that wraps one
+ *  or more chunks under a four-character type like "ILBM").
+ */
+
 import Foundation
 
 enum IFF {

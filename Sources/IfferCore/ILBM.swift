@@ -1,3 +1,13 @@
+/*
+ *  ILBM.swift
+ *
+ *  Amiga ILBM (Interleaved Bitmap) encoder. Takes a palette and an
+ *  array of per-pixel palette indices and packs them into the classic
+ *  IFF/ILBM format — BMHD header, CMAP color map, and a BODY chunk
+ *  of interleaved bitplane data. Also defines ILBMOptions, ILBMError,
+ *  and the RGB type used throughout IfferCore.
+ */
+
 import Foundation
 
 /// Options controlling how the ILBM file is produced.

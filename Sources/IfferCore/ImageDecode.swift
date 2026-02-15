@@ -1,3 +1,12 @@
+/*
+ *  ImageDecode.swift
+ *
+ *  Loads any CoreGraphics-supported image (PNG, JPEG, TIFF, …) and
+ *  renders it into a flat BGRA8 premultiplied pixel buffer in sRGB.
+ *  This gives the rest of the pipeline a single, predictable format
+ *  to work with regardless of the source file type or color profile.
+ */
+
 import CoreGraphics
 import Foundation
 import ImageIO

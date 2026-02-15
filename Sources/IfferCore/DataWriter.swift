@@ -1,3 +1,11 @@
+/*
+ *  DataWriter.swift
+ *
+ *  Tiny append-only binary writer used to build IFF chunks and headers.
+ *  Writes big-endian integers and four-character codes (FourCC) into a
+ *  Data buffer — just enough to produce correct IFF byte streams.
+ */
+
 import Foundation
 
 struct DataWriter {

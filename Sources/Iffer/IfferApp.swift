@@ -1,3 +1,12 @@
+/*
+ *  IfferApp.swift
+ *
+ *  SwiftUI application entry point. Presents a drop zone where the user
+ *  drags in a PNG or JPEG; the file is converted to Amiga ILBM format
+ *  on a background thread with a progress bar, and the .iff output is
+ *  written next to the original file.
+ */
+
 import SwiftUI
 import UniformTypeIdentifiers
 import IfferCore

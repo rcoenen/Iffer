@@ -1,3 +1,13 @@
+/*
+ *  Quantize.swift
+ *
+ *  Color quantization using the median-cut algorithm. Reduces a full-
+ *  color image to a fixed palette (2–256 colors) and maps every pixel
+ *  to its nearest palette entry via a precomputed 15-bit lookup table.
+ *  Histogram building, LUT generation, and palette mapping are all
+ *  parallelized across available CPU cores.
+ */
+
 import Foundation
 
 /// Deterministic median-cut color quantizer.
