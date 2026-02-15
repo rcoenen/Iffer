@@ -39,6 +39,22 @@ public enum AmigaDisplayMode: String, CaseIterable, Sendable {
     case loresInterlace = "Low Res Interlace"
     case hiresInterlace = "High Res Interlace"
 
+    /// Human-readable label including typical classic Amiga screen dimensions.
+    ///
+    /// Note: ILBM images can be any size; these are the conventional screen sizes.
+    public var label: String {
+        switch self {
+        case .lores:
+            return "Low Res (320x256 PAL / 320x200 NTSC)"
+        case .hires:
+            return "High Res (640x256 PAL / 640x200 NTSC)"
+        case .loresInterlace:
+            return "Low Res Interlace (320x512 PAL / 320x400 NTSC)"
+        case .hiresInterlace:
+            return "High Res Interlace (640x512 PAL / 640x400 NTSC)"
+        }
+    }
+
     // Classic ViewPort->Modes flags stored in CAMG for ILBM.
     // HIRES = 0x8000, LACE = 0x0004 (standard Amiga conventions).
     public var camgViewModes: UInt32 {

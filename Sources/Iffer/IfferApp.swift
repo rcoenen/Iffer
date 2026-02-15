@@ -79,10 +79,10 @@ private struct ContentView: View {
 
                 Picker("Screen", selection: $displayMode) {
                     ForEach(AmigaDisplayMode.allCases, id: \.self) { m in
-                        Text(m.rawValue).tag(m)
+                        Text(m.label).tag(m)
                     }
                 }
-                .frame(width: 200)
+                .frame(width: 320)
 
                 Toggle("Write CAMG", isOn: $writeCAMG)
             }
