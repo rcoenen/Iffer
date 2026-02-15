@@ -1,7 +1,8 @@
 import Foundation
 
 public enum Quantize {
-    // Deterministic median-cut quantizer on a reduced-color histogram for speed and stability.
+    // Deterministic median-cut quantizer. Histogram building, LUT generation,
+    // and palette mapping are parallelized across available cores.
     public static func quantize(
         _ img: BGRAImage,
         paletteSize: Int,
@@ -16,56 +17,73 @@ public enum Quantize {
             // We still accept the option but do not apply it yet.
         }
 
-        // Composite alpha over black (ignore transparency).
-        let w = img.width
-        let h = img.height
-        let src = img.pixels
+        progress?(0.0)
 
-        // 5-bit per channel histogram (32*32*32 = 32768 bins).
-        var hist = [UInt32](repeating: 0, count: 32 * 32 * 32)
-        hist.withUnsafeMutableBufferPointer { hb in
-            for y in 0..<h {
-                let row = y * img.bytesPerRow
-                for x in 0..<w {
-                    let i = row + x * 4
-                    let b = src[i]
-                    let g = src[i + 1]
-                    let r = src[i + 2]
-                    let a = src[i + 3]
-                    let (rr, gg, bb) = compositeOverBlack(r: r, g: g, b: b, a: a)
-                    let bin = binIndex(r: rr, g: gg, b: bb)
-                    hb[bin] &+= 1
-                }
-                if (y & 7) == 0 || y == (h - 1) {
-                    progress?(0.55 * (Double(y + 1) / Double(max(1, h))))
-                }
-            }
-        }
+        // Phase 1: Build 5-bit histogram (parallel).
+        let hist = buildHistogram(img)
+        progress?(0.5)
 
-        progress?(0.6)
+        // Phase 2: Median-cut palette generation.
         let palette = medianCutPalette(fromHistogram: hist, targetCount: paletteSize)
+        progress?(0.6)
+
+        // Phase 3: Build LUT + map pixels to palette (parallel).
         let indices = mapToPalette(img, palette: palette, progress: { q in
-            // Map palette phase: 0.6 -> 1.0
             progress?(0.6 + 0.4 * q)
         })
         progress?(1.0)
         return (palette, indices)
     }
 
-    private static func compositeOverBlack(r: UInt8, g: UInt8, b: UInt8, a: UInt8) -> (UInt8, UInt8, UInt8) {
-        if a == 255 { return (r, g, b) }
-        if a == 0 { return (0, 0, 0) }
-        // Decoder produces premultiplied pixels. Since we composite over black, premultiplied values
-        // are already correct for a black background.
-        return (r, g, b)
+    // MARK: - Histogram (parallel)
+
+    private static func buildHistogram(_ img: BGRAImage) -> [UInt32] {
+        let w = img.width
+        let h = img.height
+        let bytesPerRow = img.bytesPerRow
+        let binCount = 32 * 32 * 32
+        let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
+
+        // Per-thread histograms in a single flat allocation.
+        let allHists = UnsafeMutablePointer<UInt32>.allocate(capacity: binCount * nThreads)
+        allHists.initialize(repeating: 0, count: binCount * nThreads)
+        defer { allHists.deallocate() }
+
+        img.pixels.withUnsafeBufferPointer { srcBuf in
+            nonisolated(unsafe) let src = srcBuf.baseAddress!
+            nonisolated(unsafe) let histPtr = allHists
+            DispatchQueue.concurrentPerform(iterations: nThreads) { t in
+                let localHist = histPtr + t * binCount
+                let yStart = t * h / nThreads
+                let yEnd = (t + 1) * h / nThreads
+                for y in yStart..<yEnd {
+                    var p = src + y * bytesPerRow
+                    for _ in 0..<w {
+                        // BGRA layout: B=p[0] G=p[1] R=p[2] A=p[3].
+                        // Premultiplied over black — RGB values are already final.
+                        let bin = ((Int(p[2]) >> 3) << 10) | ((Int(p[1]) >> 3) << 5) | (Int(p[0]) >> 3)
+                        localHist[bin] &+= 1
+                        p += 4
+                    }
+                }
+            }
+        }
+
+        // Merge per-thread histograms.
+        var hist = [UInt32](repeating: 0, count: binCount)
+        hist.withUnsafeMutableBufferPointer { hb in
+            let dst = hb.baseAddress!
+            for t in 0..<nThreads {
+                let threadHist = allHists + t * binCount
+                for i in 0..<binCount {
+                    dst[i] &+= threadHist[i]
+                }
+            }
+        }
+        return hist
     }
 
-    private static func binIndex(r: UInt8, g: UInt8, b: UInt8) -> Int {
-        let rr = Int(r) >> 3
-        let gg = Int(g) >> 3
-        let bb = Int(b) >> 3
-        return (rr << 10) | (gg << 5) | bb
-    }
+    // MARK: - Median Cut
 
     private struct Box {
         var r0: Int, r1: Int
@@ -126,7 +144,6 @@ public enum Quantize {
                 return .b
             }()
 
-            // Build list of (coord, count) along axis
             var totals = Array(repeating: UInt32(0), count: 32)
             switch axis {
             case .r:
@@ -161,13 +178,17 @@ public enum Quantize {
 
             let total = box.count
             if total == 0 { return nil }
-            func bestCut(low: Int, high: Int) -> Int? {
+
+            // Returns (cutCoordinate, leftCount) so callers can derive child box
+            // counts without re-scanning the histogram.
+            func bestCut(low: Int, high: Int) -> (cut: Int, leftCount: UInt32)? {
                 var acc: UInt32 = 0
                 var best: Int?
+                var bestAcc: UInt32 = 0
                 var bestDiff: UInt32 = .max
                 for c in low...high {
                     acc &+= totals[c]
-                    if c == high { break } // can't cut after the max coordinate
+                    if c == high { break }
                     let left = acc
                     let right = total &- left
                     if left == 0 || right == 0 { continue }
@@ -175,42 +196,43 @@ public enum Quantize {
                     if diff < bestDiff {
                         bestDiff = diff
                         best = c
+                        bestAcc = acc
                         if diff == 0 { break }
                     }
                 }
-                return best
+                guard let best else { return nil }
+                return (best, bestAcc)
             }
 
-            var cut: Int?
             switch axis {
             case .r:
-                cut = bestCut(low: box.r0, high: box.r1)
-                guard let cut, cut >= box.r0, cut < box.r1 else { return nil }
+                guard let result = bestCut(low: box.r0, high: box.r1),
+                      result.cut >= box.r0, result.cut < box.r1 else { return nil }
                 var a = box; var b = box
-                a.r1 = cut
-                b.r0 = cut + 1
-                a.count = boxCount(a)
-                b.count = boxCount(b)
+                a.r1 = result.cut
+                b.r0 = result.cut + 1
+                a.count = result.leftCount
+                b.count = total &- result.leftCount
                 shrink(&a); shrink(&b)
                 return (a, b)
             case .g:
-                cut = bestCut(low: box.g0, high: box.g1)
-                guard let cut, cut >= box.g0, cut < box.g1 else { return nil }
+                guard let result = bestCut(low: box.g0, high: box.g1),
+                      result.cut >= box.g0, result.cut < box.g1 else { return nil }
                 var a = box; var b = box
-                a.g1 = cut
-                b.g0 = cut + 1
-                a.count = boxCount(a)
-                b.count = boxCount(b)
+                a.g1 = result.cut
+                b.g0 = result.cut + 1
+                a.count = result.leftCount
+                b.count = total &- result.leftCount
                 shrink(&a); shrink(&b)
                 return (a, b)
             case .b:
-                cut = bestCut(low: box.b0, high: box.b1)
-                guard let cut, cut >= box.b0, cut < box.b1 else { return nil }
+                guard let result = bestCut(low: box.b0, high: box.b1),
+                      result.cut >= box.b0, result.cut < box.b1 else { return nil }
                 var a = box; var b = box
-                a.b1 = cut
-                b.b0 = cut + 1
-                a.count = boxCount(a)
-                b.count = boxCount(b)
+                a.b1 = result.cut
+                b.b0 = result.cut + 1
+                a.count = result.leftCount
+                b.count = total &- result.leftCount
                 shrink(&a); shrink(&b)
                 return (a, b)
             }
@@ -227,7 +249,6 @@ public enum Quantize {
                     for b in box.b0...box.b1 {
                         let c = UInt64(hist[base | b])
                         if c == 0 { continue }
-                        // Use bin center expanded to 8-bit.
                         let rr = UInt64((r << 3) | 0x04)
                         let gg = UInt64((g << 3) | 0x04)
                         let bb = UInt64((b << 3) | 0x04)
@@ -253,8 +274,6 @@ public enum Quantize {
         var boxes: [Box] = [root]
         while boxes.count < targetCount {
             func score(_ box: Box) -> Double {
-                // Favor boxes that both contain many pixels and span a large color volume, so small-but-vivid
-                // clusters (e.g. tiny UI accents) are less likely to be averaged away into grayscale.
                 let r = (box.r1 - box.r0) + 1
                 let g = (box.g1 - box.g0) + 1
                 let b = (box.b1 - box.b0) + 1
@@ -262,7 +281,6 @@ public enum Quantize {
                 return Double(box.count) * volume
             }
 
-            // Try to split the best-scoring splittable box.
             let sorted = boxes.enumerated().sorted(by: { score($0.element) > score($1.element) })
             var didSplit = false
             for (idx, candidate) in sorted {
@@ -277,7 +295,6 @@ public enum Quantize {
             if !didSplit { break }
         }
 
-        // If we couldn't reach targetCount, pad with black.
         var palette: [RGB] = boxes.map(averageColor)
         if palette.count < targetCount {
             let fill = palette.last ?? RGB(r: 0, g: 0, b: 0)
@@ -288,6 +305,8 @@ public enum Quantize {
         return palette
     }
 
+    // MARK: - Palette Mapping (parallel)
+
     private static func mapToPalette(
         _ img: BGRAImage,
         palette: [RGB],
@@ -295,64 +314,92 @@ public enum Quantize {
     ) -> [UInt8] {
         let w = img.width
         let h = img.height
-        var out = [UInt8](repeating: 0, count: w * h)
-        let src = img.pixels
 
-        // Fast path: precompute a 15-bit (5/5/5) lookup table mapping bin -> nearest palette index.
-        // This turns the mapping from O(pixels * palette) into O(pixels) after a small fixed prepass.
+        // Build 15-bit LUT: bin -> nearest palette index (parallel).
         let lut = makeBinToPaletteLUT(palette: palette)
+        progress?(0.5)
 
-        for y in 0..<h {
-            let row = y * img.bytesPerRow
-            for x in 0..<w {
-                let i = row + x * 4
-                let b = src[i]
-                let g = src[i + 1]
-                let r = src[i + 2]
-                let a = src[i + 3]
-                let (rr, gg, bb) = compositeOverBlack(r: r, g: g, b: b, a: a)
-                let bin = binIndex(r: rr, g: gg, b: bb)
-                out[y * w + x] = lut[bin]
-            }
-            if (y & 7) == 0 || y == (h - 1) {
-                progress?(Double(y + 1) / Double(max(1, h)))
+        var out = [UInt8](repeating: 0, count: w * h)
+        let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
+
+        out.withUnsafeMutableBufferPointer { outBuf in
+            img.pixels.withUnsafeBufferPointer { srcBuf in
+                lut.withUnsafeBufferPointer { lutBuf in
+                    nonisolated(unsafe) let outBase = outBuf.baseAddress!
+                    nonisolated(unsafe) let srcBase = srcBuf.baseAddress!
+                    nonisolated(unsafe) let lutBase = lutBuf.baseAddress!
+                    let bytesPerRow = img.bytesPerRow
+
+                    DispatchQueue.concurrentPerform(iterations: nThreads) { t in
+                        let yStart = t * h / nThreads
+                        let yEnd = (t + 1) * h / nThreads
+                        for y in yStart..<yEnd {
+                            var p = srcBase + y * bytesPerRow
+                            var o = outBase + y * w
+                            for _ in 0..<w {
+                                let bin = ((Int(p[2]) >> 3) << 10) | ((Int(p[1]) >> 3) << 5) | (Int(p[0]) >> 3)
+                                o.pointee = lutBase[bin]
+                                p += 4
+                                o += 1
+                            }
+                        }
+                    }
+                }
             }
         }
+        progress?(1.0)
         return out
     }
 
     private static func makeBinToPaletteLUT(palette: [RGB]) -> [UInt8] {
-        var lut = [UInt8](repeating: 0, count: 32 * 32 * 32)
-        for r5 in 0..<32 {
-            for g5 in 0..<32 {
-                for b5 in 0..<32 {
-                    let bin = (r5 << 10) | (g5 << 5) | b5
-                    let r = UInt8((r5 << 3) | 0x04)
-                    let g = UInt8((g5 << 3) | 0x04)
-                    let b = UInt8((b5 << 3) | 0x04)
-                    lut[bin] = nearestColorIndex(r: r, g: g, b: b, palette: palette)
+        let binCount = 32 * 32 * 32
+        let palCount = palette.count
+
+        // Flatten palette into SoA layout for cache-friendly distance calculations.
+        let palR = UnsafeMutablePointer<Int>.allocate(capacity: palCount)
+        let palG = UnsafeMutablePointer<Int>.allocate(capacity: palCount)
+        let palB = UnsafeMutablePointer<Int>.allocate(capacity: palCount)
+        defer { palR.deallocate(); palG.deallocate(); palB.deallocate() }
+        for i in 0..<palCount {
+            palR[i] = Int(palette[i].r)
+            palG[i] = Int(palette[i].g)
+            palB[i] = Int(palette[i].b)
+        }
+
+        var lut = [UInt8](repeating: 0, count: binCount)
+        lut.withUnsafeMutableBufferPointer { lutBuf in
+            nonisolated(unsafe) let lutBase = lutBuf.baseAddress!
+            nonisolated(unsafe) let pR = palR
+            nonisolated(unsafe) let pG = palG
+            nonisolated(unsafe) let pB = palB
+
+            // Parallelize over the 32 red-channel slices.
+            DispatchQueue.concurrentPerform(iterations: 32) { r5 in
+                let rr = (r5 << 3) | 0x04
+                for g5 in 0..<32 {
+                    let gg = (g5 << 3) | 0x04
+                    let binBase = (r5 << 10) | (g5 << 5)
+                    for b5 in 0..<32 {
+                        let bb = (b5 << 3) | 0x04
+                        var best = 0
+                        var bestDist = Int.max
+                        for i in 0..<palCount {
+                            let dr = rr - pR[i]
+                            let dg = gg - pG[i]
+                            let db = bb - pB[i]
+                            let d = dr * dr + dg * dg + db * db
+                            if d < bestDist {
+                                bestDist = d
+                                best = i
+                                if d == 0 { break }
+                            }
+                        }
+                        lutBase[binBase | b5] = UInt8(best)
+                    }
                 }
             }
         }
         return lut
-    }
-
-    private static func nearestColorIndex(r: UInt8, g: UInt8, b: UInt8, palette: [RGB]) -> UInt8 {
-        var best: Int = 0
-        var bestDist: Int = Int.max
-        let rr = Int(r), gg = Int(g), bb = Int(b)
-        for (i, c) in palette.enumerated() {
-            let dr = rr - Int(c.r)
-            let dg = gg - Int(c.g)
-            let db = bb - Int(c.b)
-            let d = dr * dr + dg * dg + db * db
-            if d < bestDist {
-                bestDist = d
-                best = i
-                if d == 0 { break }
-            }
-        }
-        return UInt8(best)
     }
 }
 

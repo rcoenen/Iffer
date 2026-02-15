@@ -105,33 +105,77 @@ public struct ILBMFile {
     private func encodeBODY(progress: (@Sendable (Double) -> Void)? = nil) -> Data {
         precondition(indices.count == width * height)
         let bytesPerPlaneRow = ((width + 15) / 16) * 2
+        let rowStride = nPlanes * bytesPerPlaneRow
+        let w = width
+        let h = height
+        let nP = nPlanes
+        let bppr = bytesPerPlaneRow
+        let localIndices = indices
 
-        var out = Data(count: height * nPlanes * bytesPerPlaneRow)
+        var out = Data(count: h * rowStride)
         out.withUnsafeMutableBytes { raw in
             guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for y in 0..<height {
-                let rowBase = y * nPlanes * bytesPerPlaneRow
-                memset(dst.advanced(by: rowBase), 0, nPlanes * bytesPerPlaneRow)
+            memset(dst, 0, h * rowStride)
 
-                for x in 0..<width {
-                    let idx = Int(indices[y * width + x])
-                    let byteIndex = x >> 3
-                    let bitMask = UInt8(1 << (7 - (x & 7)))
-                    let pixelBase = rowBase + byteIndex
+            localIndices.withUnsafeBufferPointer { idxBuf in
+                nonisolated(unsafe) let dstPtr = dst
+                nonisolated(unsafe) let idxBase = idxBuf.baseAddress!
+                let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
 
-                    // Write all planes for this pixel.
-                    // This is still O(nPlanes) but avoids per-plane memset and reduces pointer arithmetic.
-                    for plane in 0..<nPlanes {
-                        if ((idx >> plane) & 1) != 0 {
-                            dst[pixelBase + plane * bytesPerPlaneRow] |= bitMask
+                DispatchQueue.concurrentPerform(iterations: nThreads) { t in
+                    let yStart = t * h / nThreads
+                    let yEnd = (t + 1) * h / nThreads
+
+                    for y in yStart..<yEnd {
+                        let rowBase = y * nP * bppr
+                        let rowIndices = idxBase + y * w
+                        let fullBytes = w / 8
+                        let remainder = w & 7
+
+                        // Process 8 pixels at a time — one byte per plane, no branching.
+                        for xByte in 0..<fullBytes {
+                            let xBase = xByte * 8
+                            let i0 = Int(rowIndices[xBase])
+                            let i1 = Int(rowIndices[xBase + 1])
+                            let i2 = Int(rowIndices[xBase + 2])
+                            let i3 = Int(rowIndices[xBase + 3])
+                            let i4 = Int(rowIndices[xBase + 4])
+                            let i5 = Int(rowIndices[xBase + 5])
+                            let i6 = Int(rowIndices[xBase + 6])
+                            let i7 = Int(rowIndices[xBase + 7])
+
+                            for plane in 0..<nP {
+                                var byte: UInt8 = 0
+                                byte |= UInt8((i0 >> plane) & 1) << 7
+                                byte |= UInt8((i1 >> plane) & 1) << 6
+                                byte |= UInt8((i2 >> plane) & 1) << 5
+                                byte |= UInt8((i3 >> plane) & 1) << 4
+                                byte |= UInt8((i4 >> plane) & 1) << 3
+                                byte |= UInt8((i5 >> plane) & 1) << 2
+                                byte |= UInt8((i6 >> plane) & 1) << 1
+                                byte |= UInt8((i7 >> plane) & 1)
+                                dstPtr[rowBase + plane * bppr + xByte] = byte
+                            }
+                        }
+
+                        // Handle remaining pixels (width not a multiple of 8).
+                        if remainder > 0 {
+                            let xBase = fullBytes * 8
+                            for plane in 0..<nP {
+                                var byte: UInt8 = 0
+                                for bit in 0..<remainder {
+                                    if (Int(rowIndices[xBase + bit]) >> plane) & 1 != 0 {
+                                        byte |= UInt8(1 << (7 - bit))
+                                    }
+                                }
+                                dstPtr[rowBase + plane * bppr + fullBytes] = byte
+                            }
                         }
                     }
                 }
-                if (y & 7) == 0 || y == (height - 1) {
-                    progress?(Double(y + 1) / Double(max(1, height)))
-                }
             }
         }
+        progress?(1.0)
         return out
     }
 }
