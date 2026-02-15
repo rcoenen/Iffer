@@ -166,6 +166,11 @@ public struct ILBMFile {
     private func encodeBODY(progress: (@Sendable (Double) -> Void)? = nil) -> Data {
         precondition(indices.count == width * height)
 
+        if width <= 0 || height <= 0 {
+            progress?(1.0)
+            return Data()
+        }
+
         // Each bitplane row is word-aligned (even byte count).
         let bytesPerPlaneRow = ((width + 15) / 16) * 2
 
@@ -188,7 +193,8 @@ public struct ILBMFile {
                 // nonisolated(unsafe): pointers are safe here because each thread writes
                 // to disjoint row ranges and reads from shared immutable data.
                 nonisolated(unsafe) let dstPtr = dst
-                nonisolated(unsafe) let idxBase = idxBuf.baseAddress!
+                guard let idxBaseSafe = idxBuf.baseAddress else { return }
+                nonisolated(unsafe) let idxBase = idxBaseSafe
                 let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
 
                 DispatchQueue.concurrentPerform(iterations: nThreads) { t in

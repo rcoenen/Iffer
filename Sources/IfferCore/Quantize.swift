@@ -62,6 +62,11 @@ public enum Quantize {
 
         progress?(0.0)
 
+        // Hardening: treat empty images as a valid no-op conversion.
+        if img.width <= 0 || img.height <= 0 {
+            return (palette: Array(repeating: RGB(r: 0, g: 0, b: 0), count: paletteSize), indices: [])
+        }
+
         // Phase 1: Build 5-bit-per-channel histogram (parallel over rows).
         let hist = buildHistogram(img)
         progress?(0.5)
@@ -97,6 +102,9 @@ public enum Quantize {
         let h = img.height
         let bytesPerRow = img.bytesPerRow
         let binCount = 32 * 32 * 32
+        if w <= 0 || h <= 0 {
+            return [UInt32](repeating: 0, count: binCount)
+        }
         let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
 
         // Flat allocation: nThreads histograms laid out contiguously.
@@ -106,9 +114,10 @@ public enum Quantize {
         defer { allHists.deallocate() }
 
         img.pixels.withUnsafeBufferPointer { srcBuf in
+            guard let srcBase = srcBuf.baseAddress else { return }
             // nonisolated(unsafe): safe because each thread reads from shared immutable
             // pixel data and writes to its own non-overlapping histogram slice.
-            nonisolated(unsafe) let src = srcBuf.baseAddress!
+            nonisolated(unsafe) let src = srcBase
             nonisolated(unsafe) let histPtr = allHists
             DispatchQueue.concurrentPerform(iterations: nThreads) { t in
                 let localHist = histPtr + t * binCount
@@ -362,16 +371,32 @@ public enum Quantize {
             // Scoring: favor boxes that are both populous and span a large color volume.
             // This ensures small-but-vivid clusters (e.g. tiny UI accents) aren't averaged
             // away into grayscale by a single dominant background color.
-            func score(_ box: Box) -> Double {
+            func score(_ box: Box) -> UInt64 {
                 let r = (box.r1 - box.r0) + 1
                 let g = (box.g1 - box.g0) + 1
                 let b = (box.b1 - box.b0) + 1
-                let volume = Double(r * g * b)
-                return Double(box.count) * volume
+                let volume = UInt64(r * g * b)
+                return UInt64(box.count) * volume
             }
 
             // Pick the highest-scoring splittable box, split it, and replace it with the children.
-            let sorted = boxes.enumerated().sorted(by: { score($0.element) > score($1.element) })
+            let sorted = boxes.enumerated().sorted { a, b in
+                let sa = score(a.element)
+                let sb = score(b.element)
+                if sa != sb { return sa > sb }
+                if a.element.count != b.element.count { return a.element.count > b.element.count }
+                // Deterministic tie-breaker: prefer wider color ranges, then earlier index.
+                let ra = a.element.r1 - a.element.r0
+                let rb = b.element.r1 - b.element.r0
+                if ra != rb { return ra > rb }
+                let ga = a.element.g1 - a.element.g0
+                let gb = b.element.g1 - b.element.g0
+                if ga != gb { return ga > gb }
+                let ba = a.element.b1 - a.element.b0
+                let bb = b.element.b1 - b.element.b0
+                if ba != bb { return ba > bb }
+                return a.offset < b.offset
+            }
             var didSplit = false
             for (idx, candidate) in sorted {
                 if candidate.count == 0 { continue }
@@ -411,6 +436,11 @@ public enum Quantize {
         let w = img.width
         let h = img.height
 
+        if w <= 0 || h <= 0 {
+            progress?(1.0)
+            return []
+        }
+
         // Build the LUT first (parallel over 32 red-channel slices).
         let lut = makeBinToPaletteLUT(palette: palette)
         progress?(0.5)
@@ -419,11 +449,14 @@ public enum Quantize {
         let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
 
         out.withUnsafeMutableBufferPointer { outBuf in
+            guard let outBaseSafe = outBuf.baseAddress else { return }
             img.pixels.withUnsafeBufferPointer { srcBuf in
+                guard let srcBaseSafe = srcBuf.baseAddress else { return }
                 lut.withUnsafeBufferPointer { lutBuf in
-                    nonisolated(unsafe) let outBase = outBuf.baseAddress!
-                    nonisolated(unsafe) let srcBase = srcBuf.baseAddress!
-                    nonisolated(unsafe) let lutBase = lutBuf.baseAddress!
+                    guard let lutBaseSafe = lutBuf.baseAddress else { return }
+                    nonisolated(unsafe) let outBase = outBaseSafe
+                    nonisolated(unsafe) let srcBase = srcBaseSafe
+                    nonisolated(unsafe) let lutBase = lutBaseSafe
                     let bytesPerRow = img.bytesPerRow
 
                     DispatchQueue.concurrentPerform(iterations: nThreads) { t in
@@ -459,6 +492,10 @@ public enum Quantize {
         let binCount = 32 * 32 * 32
         let palCount = palette.count
 
+        if palCount <= 0 {
+            return [UInt8](repeating: 0, count: binCount)
+        }
+
         // Struct-of-Arrays layout avoids strided access through [RGB].
         let palR = UnsafeMutablePointer<Int>.allocate(capacity: palCount)
         let palG = UnsafeMutablePointer<Int>.allocate(capacity: palCount)
@@ -472,7 +509,8 @@ public enum Quantize {
 
         var lut = [UInt8](repeating: 0, count: binCount)
         lut.withUnsafeMutableBufferPointer { lutBuf in
-            nonisolated(unsafe) let lutBase = lutBuf.baseAddress!
+            guard let lutBaseSafe = lutBuf.baseAddress else { return }
+            nonisolated(unsafe) let lutBase = lutBaseSafe
             nonisolated(unsafe) let pR = palR
             nonisolated(unsafe) let pG = palG
             nonisolated(unsafe) let pB = palB
