@@ -1,8 +1,16 @@
 import Foundation
 
+/// Options controlling how the ILBM file is produced.
 public struct ILBMOptions: Sendable {
-    public var paletteSize: Int // 2,4,8,...,256
+    /// Number of palette entries. Must be a power of two in 2...256.
+    /// Determines the bitplane count: `nPlanes = paletteSize.trailingZeroBitCount`.
+    public var paletteSize: Int
+
+    /// Whether to apply Floyd-Steinberg dithering (not yet implemented).
     public var dither: Bool
+
+    /// When true, ensures the output is compatible with Deluxe Paint (no compression,
+    /// palette padded to exactly 2^nPlanes entries, etc.).
     public var deluxePaintCompatible: Bool
 
     public init(paletteSize: Int = 32, dither: Bool = false, deluxePaintCompatible: Bool = true) {
@@ -26,12 +34,34 @@ public enum ILBMError: Error, CustomStringConvertible {
     }
 }
 
+/// Represents the data needed to produce an ILBM (Interleaved Bitmap) file.
+///
+/// ILBM is the standard Amiga image format, stored inside an IFF container.
+/// An ILBM file contains:
+///   - **BMHD** — Bitmap header (dimensions, bitplane count, compression, aspect ratio)
+///   - **CMAP** — Color map (the RGB palette, 3 bytes per entry)
+///   - **BODY** — Pixel data in interleaved bitplane format
+///
+/// ## Bitplane encoding
+///
+/// Unlike chunky formats (1 byte per pixel), ILBM stores pixels as *bitplanes*.
+/// Each bitplane is a 1-bit-per-pixel bitmap holding one bit of the palette index.
+/// For `nPlanes` bitplanes, each pixel's palette index is reconstructed by reading
+/// bit N from plane N. The planes for each scanline are interleaved in the BODY:
+///
+///   ```
+///   row 0, plane 0  |  row 0, plane 1  |  ...  |  row 0, plane N-1
+///   row 1, plane 0  |  row 1, plane 1  |  ...  |  row 1, plane N-1
+///   ...
+///   ```
+///
+/// Each plane row is word-aligned (padded to an even number of bytes).
 public struct ILBMFile {
     public var width: Int
     public var height: Int
     public var nPlanes: Int
-    public var palette: [RGB] // length == 2^nPlanes
-    public var indices: [UInt8] // width*height, each in 0..<palette.count
+    public var palette: [RGB]    // length == 2^nPlanes
+    public var indices: [UInt8]  // width*height, each in 0..<palette.count
 
     public init(width: Int, height: Int, nPlanes: Int, palette: [RGB], indices: [UInt8]) {
         self.width = width
@@ -41,6 +71,7 @@ public struct ILBMFile {
         self.indices = indices
     }
 
+    /// Encode the image as a complete IFF FORM "ILBM" blob, ready to write to disk.
     public func encodeILBM(
         deluxePaintCompatible: Bool,
         progress: (@Sendable (Double) -> Void)? = nil
@@ -62,26 +93,28 @@ public struct ILBMFile {
         ])
     }
 
+    /// Encode the 20-byte BMHD (bitmap header) chunk payload.
+    /// See Amiga ROM Kernel Reference Manual for the field layout.
     private func encodeBMHD(deluxePaintCompatible: Bool) -> Data {
-        // ILBM BMHD is 20 bytes.
-        // Ref: Amiga ILBM bitmap header.
         var w = DataWriter()
-        w.writeUInt16BE(UInt16(width))
-        w.writeUInt16BE(UInt16(height))
-        w.writeInt16BE(0) // x
-        w.writeInt16BE(0) // y
-        w.writeUInt8(UInt8(nPlanes))
-        w.writeUInt8(deluxePaintCompatible ? 0 : 0) // masking: 0 = none (v1 always none)
-        w.writeUInt8(deluxePaintCompatible ? 0 : 0) // compression: 0 = none (v1 always none)
-        w.writeUInt8(0) // pad1
-        w.writeUInt16BE(0) // transparentColor
-        w.writeUInt8(1) // xAspect (unknown; 1 is safe)
-        w.writeUInt8(1) // yAspect
-        w.writeInt16BE(Int16(width)) // pageWidth
-        w.writeInt16BE(Int16(height)) // pageHeight
+        w.writeUInt16BE(UInt16(width))   // w
+        w.writeUInt16BE(UInt16(height))  // h
+        w.writeInt16BE(0)                // x origin
+        w.writeInt16BE(0)                // y origin
+        w.writeUInt8(UInt8(nPlanes))     // nPlanes
+        w.writeUInt8(0)                  // masking: none
+        w.writeUInt8(0)                  // compression: none (uncompressed)
+        w.writeUInt8(0)                  // pad
+        w.writeUInt16BE(0)               // transparentColor
+        w.writeUInt8(1)                  // xAspect
+        w.writeUInt8(1)                  // yAspect
+        w.writeInt16BE(Int16(width))     // pageWidth
+        w.writeInt16BE(Int16(height))    // pageHeight
         return w.data
     }
 
+    /// Encode the CMAP (color map) chunk payload: 3 bytes (R, G, B) per palette entry.
+    /// In Deluxe Paint mode, pads or truncates the palette to exactly 2^nPlanes entries.
     private func encodeCMAP(deluxePaintCompatible: Bool) -> Data {
         let expectedCount = 1 << nPlanes
         var pal = palette
@@ -102,10 +135,34 @@ public struct ILBMFile {
         return w.data
     }
 
+    /// Encode the BODY chunk: convert chunky palette indices into interleaved bitplane data.
+    ///
+    /// ## Layout
+    ///
+    /// Each scanline produces `nPlanes` bitplane rows, each `bytesPerPlaneRow` bytes wide.
+    /// `bytesPerPlaneRow` is word-aligned: `((width + 15) / 16) * 2`.
+    ///
+    /// ## Parallelization
+    ///
+    /// Rows are independent — each thread processes a contiguous range of scanlines,
+    /// writing to non-overlapping slices of the output buffer.
+    ///
+    /// ## 8-pixel batching
+    ///
+    /// Since each byte in a bitplane row packs 8 horizontal pixels, we process pixels
+    /// in groups of 8. For each group, we gather 8 palette indices and extract the
+    /// relevant bit for each plane using arithmetic shifts — no conditional branches
+    /// in the inner loop.
     private func encodeBODY(progress: (@Sendable (Double) -> Void)? = nil) -> Data {
         precondition(indices.count == width * height)
+
+        // Each bitplane row is word-aligned (even byte count).
         let bytesPerPlaneRow = ((width + 15) / 16) * 2
+
+        // Total bytes per scanline across all planes.
         let rowStride = nPlanes * bytesPerPlaneRow
+
+        // Copy struct fields into locals so the concurrent closure doesn't capture `self`.
         let w = width
         let h = height
         let nP = nPlanes
@@ -118,6 +175,8 @@ public struct ILBMFile {
             memset(dst, 0, h * rowStride)
 
             localIndices.withUnsafeBufferPointer { idxBuf in
+                // nonisolated(unsafe): pointers are safe here because each thread writes
+                // to disjoint row ranges and reads from shared immutable data.
                 nonisolated(unsafe) let dstPtr = dst
                 nonisolated(unsafe) let idxBase = idxBuf.baseAddress!
                 let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
@@ -132,7 +191,9 @@ public struct ILBMFile {
                         let fullBytes = w / 8
                         let remainder = w & 7
 
-                        // Process 8 pixels at a time — one byte per plane, no branching.
+                        // Main loop: process 8 pixels → 1 byte per plane.
+                        // For each group of 8 palette indices, extract bit `plane` from
+                        // each index and pack them MSB-first into a single byte.
                         for xByte in 0..<fullBytes {
                             let xBase = xByte * 8
                             let i0 = Int(rowIndices[xBase])
@@ -158,7 +219,7 @@ public struct ILBMFile {
                             }
                         }
 
-                        // Handle remaining pixels (width not a multiple of 8).
+                        // Tail: handle the last 1–7 pixels if width isn't a multiple of 8.
                         if remainder > 0 {
                             let xBase = fullBytes * 8
                             for plane in 0..<nP {
@@ -180,6 +241,7 @@ public struct ILBMFile {
     }
 }
 
+/// A simple RGB triplet (8 bits per channel, no alpha).
 public struct RGB: Equatable, Sendable {
     public var r: UInt8
     public var g: UInt8

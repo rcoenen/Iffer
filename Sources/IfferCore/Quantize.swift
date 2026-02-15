@@ -1,8 +1,41 @@
 import Foundation
 
+/// Deterministic median-cut color quantizer.
+///
+/// Reduces a full-color BGRA image to a fixed-size palette (2–256 colors) and produces
+/// a per-pixel index array mapping each pixel to its nearest palette entry.
+///
+/// ## Algorithm overview
+///
+///   1. **Histogram** — Pixels are binned into a reduced 15-bit color space (5 bits per
+///      channel, 32^3 = 32768 bins). This compresses millions of unique colors into a
+///      small, cache-friendly structure while preserving enough resolution for good splits.
+///
+///   2. **Median cut** — The 3D color cube is recursively split along the axis with the
+///      widest range, choosing cut points that balance pixel count. Each split produces
+///      two child boxes; the process repeats until we reach `paletteSize` boxes. The
+///      final palette color for each box is the weighted average of its histogram bins.
+///
+///   3. **Palette mapping** — A 15-bit lookup table (LUT) maps every possible bin to its
+///      nearest palette entry by squared Euclidean distance. Then each pixel is mapped in
+///      O(1) via the LUT instead of O(paletteSize).
+///
+/// ## Parallelization
+///
+/// Phases 1 and 3 are embarrassingly parallel (each row is independent) and use
+/// `DispatchQueue.concurrentPerform` across available CPU cores. The LUT build in
+/// phase 3 parallelizes over the 32 red-channel slices. Phase 2 (median cut) is
+/// sequential but operates on the small 32768-bin histogram, not on raw pixels.
 public enum Quantize {
-    // Deterministic median-cut quantizer. Histogram building, LUT generation,
-    // and palette mapping are parallelized across available cores.
+
+    /// Quantize `img` to `paletteSize` colors.
+    ///
+    /// - Parameters:
+    ///   - img: Source image in BGRA8 premultiplied format.
+    ///   - paletteSize: Must be a power of two in 2...256.
+    ///   - dither: Reserved for Floyd-Steinberg dithering (not yet implemented).
+    ///   - progress: Optional callback reporting 0.0→1.0 progress.
+    /// - Returns: A palette of `paletteSize` RGB colors and a flat index array (width*height).
     public static func quantize(
         _ img: BGRAImage,
         paletteSize: Int,
@@ -19,15 +52,15 @@ public enum Quantize {
 
         progress?(0.0)
 
-        // Phase 1: Build 5-bit histogram (parallel).
+        // Phase 1: Build 5-bit-per-channel histogram (parallel over rows).
         let hist = buildHistogram(img)
         progress?(0.5)
 
-        // Phase 2: Median-cut palette generation.
+        // Phase 2: Median-cut to derive the palette (sequential, operates on histogram bins only).
         let palette = medianCutPalette(fromHistogram: hist, targetCount: paletteSize)
         progress?(0.6)
 
-        // Phase 3: Build LUT + map pixels to palette (parallel).
+        // Phase 3: Build LUT then map every pixel to its nearest palette entry (both parallel).
         let indices = mapToPalette(img, palette: palette, progress: { q in
             progress?(0.6 + 0.4 * q)
         })
@@ -37,6 +70,18 @@ public enum Quantize {
 
     // MARK: - Histogram (parallel)
 
+    /// Build a 15-bit color histogram from the source image.
+    ///
+    /// Each pixel's RGB channels are quantized to 5 bits (0–31) and packed into a
+    /// single index: `(R5 << 10) | (G5 << 5) | B5`. The result is a 32768-element
+    /// array where `hist[bin]` is the number of pixels that fell into that bin.
+    ///
+    /// To parallelize without locks, each thread accumulates into its own private
+    /// histogram (128 KB each). After all threads finish, the per-thread histograms
+    /// are merged with a simple element-wise sum.
+    ///
+    /// The alpha channel is ignored — since the input is premultiplied over black,
+    /// the stored RGB values are already the composited result.
     private static func buildHistogram(_ img: BGRAImage) -> [UInt32] {
         let w = img.width
         let h = img.height
@@ -44,12 +89,15 @@ public enum Quantize {
         let binCount = 32 * 32 * 32
         let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
 
-        // Per-thread histograms in a single flat allocation.
+        // Flat allocation: nThreads histograms laid out contiguously.
+        // Thread t writes to allHists[t * binCount ..< (t+1) * binCount].
         let allHists = UnsafeMutablePointer<UInt32>.allocate(capacity: binCount * nThreads)
         allHists.initialize(repeating: 0, count: binCount * nThreads)
         defer { allHists.deallocate() }
 
         img.pixels.withUnsafeBufferPointer { srcBuf in
+            // nonisolated(unsafe): safe because each thread reads from shared immutable
+            // pixel data and writes to its own non-overlapping histogram slice.
             nonisolated(unsafe) let src = srcBuf.baseAddress!
             nonisolated(unsafe) let histPtr = allHists
             DispatchQueue.concurrentPerform(iterations: nThreads) { t in
@@ -60,7 +108,7 @@ public enum Quantize {
                     var p = src + y * bytesPerRow
                     for _ in 0..<w {
                         // BGRA layout: B=p[0] G=p[1] R=p[2] A=p[3].
-                        // Premultiplied over black — RGB values are already final.
+                        // Quantize each channel to 5 bits (>> 3) and pack into a 15-bit bin index.
                         let bin = ((Int(p[2]) >> 3) << 10) | ((Int(p[1]) >> 3) << 5) | (Int(p[0]) >> 3)
                         localHist[bin] &+= 1
                         p += 4
@@ -69,7 +117,7 @@ public enum Quantize {
             }
         }
 
-        // Merge per-thread histograms.
+        // Merge all per-thread histograms into one.
         var hist = [UInt32](repeating: 0, count: binCount)
         hist.withUnsafeMutableBufferPointer { hb in
             let dst = hb.baseAddress!
@@ -85,14 +133,23 @@ public enum Quantize {
 
     // MARK: - Median Cut
 
+    /// A box in 5-bit RGB space used by the median-cut algorithm.
+    /// Represents an axis-aligned region of the color cube with an associated pixel count.
     private struct Box {
-        var r0: Int, r1: Int
-        var g0: Int, g1: Int
-        var b0: Int, b1: Int
-        var count: UInt32
+        var r0: Int, r1: Int  // red range (inclusive), 0–31
+        var g0: Int, g1: Int  // green range
+        var b0: Int, b1: Int  // blue range
+        var count: UInt32     // total pixels in this box
     }
 
+    /// Run the median-cut algorithm on the histogram to produce `targetCount` palette colors.
+    ///
+    /// Starting from a single box spanning the entire color cube, repeatedly split the
+    /// highest-scoring box until we reach `targetCount` boxes. Each box's final color is
+    /// the pixel-count-weighted average of its histogram bins, expanded back to 8-bit RGB.
     private static func medianCutPalette(fromHistogram hist: [UInt32], targetCount: Int) -> [RGB] {
+
+        /// Count the total pixels in a box by summing histogram bins within its bounds.
         func boxCount(_ box: Box) -> UInt32 {
             var c: UInt32 = 0
             for r in box.r0...box.r1 {
@@ -106,6 +163,8 @@ public enum Quantize {
             return c
         }
 
+        /// Tighten a box's bounds to the smallest region that contains all non-empty bins.
+        /// This improves split quality by removing empty margins.
         func shrink(_ box: inout Box) {
             var r0 = 31, r1 = 0, g0 = 31, g1 = 0, b0 = 31, b1 = 0
             var any = false
@@ -132,11 +191,20 @@ public enum Quantize {
             }
         }
 
+        /// Try to split a box into two children along its widest axis.
+        ///
+        /// 1. Identify the axis (R, G, or B) with the largest coordinate range.
+        /// 2. Project the box's histogram onto that axis to get per-coordinate totals.
+        /// 3. Find the cut point that most evenly splits the pixel count.
+        /// 4. `bestCut` returns both the cut coordinate and the left-side pixel count,
+        ///    so we can set child box counts without re-scanning the histogram.
+        /// 5. Shrink both children to remove empty margins.
         func split(_ box: Box) -> (Box, Box)? {
             let rRange = box.r1 - box.r0
             let gRange = box.g1 - box.g0
             let bRange = box.b1 - box.b0
 
+            // Split along whichever axis has the widest range.
             enum Axis { case r, g, b }
             let axis: Axis = {
                 if rRange >= gRange && rRange >= bRange { return .r }
@@ -144,6 +212,7 @@ public enum Quantize {
                 return .b
             }()
 
+            // Project the box onto the chosen axis: totals[coord] = pixel count at that coordinate.
             var totals = Array(repeating: UInt32(0), count: 32)
             switch axis {
             case .r:
@@ -179,8 +248,9 @@ public enum Quantize {
             let total = box.count
             if total == 0 { return nil }
 
-            // Returns (cutCoordinate, leftCount) so callers can derive child box
-            // counts without re-scanning the histogram.
+            /// Walk the projection totals and find the cut point that most evenly
+            /// divides pixel count into left and right halves. Returns both the cut
+            /// coordinate and the accumulated left count, avoiding a re-scan.
             func bestCut(low: Int, high: Int) -> (cut: Int, leftCount: UInt32)? {
                 var acc: UInt32 = 0
                 var best: Int?
@@ -204,6 +274,8 @@ public enum Quantize {
                 return (best, bestAcc)
             }
 
+            // Create two child boxes by splitting at the chosen coordinate.
+            // Child counts are derived from bestCut's leftCount rather than re-scanning.
             switch axis {
             case .r:
                 guard let result = bestCut(low: box.r0, high: box.r1),
@@ -238,6 +310,8 @@ public enum Quantize {
             }
         }
 
+        /// Compute the weighted-average color of all histogram bins in a box.
+        /// Bin centers are expanded back to 8-bit by `(coord << 3) | 0x04` (mid-bin value).
         func averageColor(_ box: Box) -> RGB {
             var rSum: UInt64 = 0
             var gSum: UInt64 = 0
@@ -267,12 +341,17 @@ public enum Quantize {
             )
         }
 
+        // --- Main median-cut loop ---
+
         var root = Box(r0: 0, r1: 31, g0: 0, g1: 31, b0: 0, b1: 31, count: 0)
         root.count = boxCount(root)
         shrink(&root)
 
         var boxes: [Box] = [root]
         while boxes.count < targetCount {
+            // Scoring: favor boxes that are both populous and span a large color volume.
+            // This ensures small-but-vivid clusters (e.g. tiny UI accents) aren't averaged
+            // away into grayscale by a single dominant background color.
             func score(_ box: Box) -> Double {
                 let r = (box.r1 - box.r0) + 1
                 let g = (box.g1 - box.g0) + 1
@@ -281,6 +360,7 @@ public enum Quantize {
                 return Double(box.count) * volume
             }
 
+            // Pick the highest-scoring splittable box, split it, and replace it with the children.
             let sorted = boxes.enumerated().sorted(by: { score($0.element) > score($1.element) })
             var didSplit = false
             for (idx, candidate) in sorted {
@@ -295,6 +375,7 @@ public enum Quantize {
             if !didSplit { break }
         }
 
+        // Pad or trim to exactly targetCount entries.
         var palette: [RGB] = boxes.map(averageColor)
         if palette.count < targetCount {
             let fill = palette.last ?? RGB(r: 0, g: 0, b: 0)
@@ -307,6 +388,11 @@ public enum Quantize {
 
     // MARK: - Palette Mapping (parallel)
 
+    /// Map every pixel to its nearest palette entry using a precomputed 15-bit LUT.
+    ///
+    /// After building the LUT (which itself is parallelized), the per-pixel mapping is
+    /// a simple table lookup — O(1) per pixel regardless of palette size. Rows are
+    /// processed in parallel across available cores.
     private static func mapToPalette(
         _ img: BGRAImage,
         palette: [RGB],
@@ -315,7 +401,7 @@ public enum Quantize {
         let w = img.width
         let h = img.height
 
-        // Build 15-bit LUT: bin -> nearest palette index (parallel).
+        // Build the LUT first (parallel over 32 red-channel slices).
         let lut = makeBinToPaletteLUT(palette: palette)
         progress?(0.5)
 
@@ -337,6 +423,7 @@ public enum Quantize {
                             var p = srcBase + y * bytesPerRow
                             var o = outBase + y * w
                             for _ in 0..<w {
+                                // Same 15-bit bin formula as buildHistogram.
                                 let bin = ((Int(p[2]) >> 3) << 10) | ((Int(p[1]) >> 3) << 5) | (Int(p[0]) >> 3)
                                 o.pointee = lutBase[bin]
                                 p += 4
@@ -351,11 +438,18 @@ public enum Quantize {
         return out
     }
 
+    /// Build a 32768-entry lookup table mapping each 15-bit color bin to the index of
+    /// the nearest palette color by squared Euclidean distance in RGB space.
+    ///
+    /// The palette is flattened into struct-of-arrays (separate R, G, B arrays) for
+    /// cache-friendly sequential access during the distance scan. The 32 red-channel
+    /// slices are processed in parallel — each slice is 1024 bins, giving good load
+    /// balance with minimal synchronization.
     private static func makeBinToPaletteLUT(palette: [RGB]) -> [UInt8] {
         let binCount = 32 * 32 * 32
         let palCount = palette.count
 
-        // Flatten palette into SoA layout for cache-friendly distance calculations.
+        // Struct-of-Arrays layout avoids strided access through [RGB].
         let palR = UnsafeMutablePointer<Int>.allocate(capacity: palCount)
         let palG = UnsafeMutablePointer<Int>.allocate(capacity: palCount)
         let palB = UnsafeMutablePointer<Int>.allocate(capacity: palCount)
@@ -373,14 +467,16 @@ public enum Quantize {
             nonisolated(unsafe) let pG = palG
             nonisolated(unsafe) let pB = palB
 
-            // Parallelize over the 32 red-channel slices.
             DispatchQueue.concurrentPerform(iterations: 32) { r5 in
+                // Expand 5-bit coordinate to 8-bit bin center (e.g. 0→4, 1→12, ..., 31→252).
                 let rr = (r5 << 3) | 0x04
                 for g5 in 0..<32 {
                     let gg = (g5 << 3) | 0x04
                     let binBase = (r5 << 10) | (g5 << 5)
                     for b5 in 0..<32 {
                         let bb = (b5 << 3) | 0x04
+
+                        // Linear scan for nearest palette color (squared Euclidean distance).
                         var best = 0
                         var bestDist = Int.max
                         for i in 0..<palCount {

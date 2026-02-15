@@ -2,11 +2,20 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
+/// A decoded image stored as a flat array of BGRA8 premultiplied pixels.
+///
+/// Memory layout per pixel (4 bytes):
+///   byte 0 = Blue, byte 1 = Green, byte 2 = Red, byte 3 = Alpha
+///
+/// This matches the native `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little`
+/// layout that macOS uses internally, so CoreGraphics can often blit without conversion.
+/// The "premultiplied" part means each RGB channel is pre-scaled by alpha (R_stored = R * A / 255).
+/// For opaque images (A=255 everywhere) the values are identical to straight RGB.
 public struct BGRAImage: Sendable {
     public var width: Int
     public var height: Int
     public var bytesPerRow: Int
-    public var pixels: [UInt8] // BGRA8 premultiplied (alpha last byte in memory)
+    public var pixels: [UInt8]
 
     public init(width: Int, height: Int, bytesPerRow: Int, pixels: [UInt8]) {
         self.width = width
@@ -16,6 +25,8 @@ public struct BGRAImage: Sendable {
     }
 }
 
+/// Decodes any CoreGraphics-supported image format (PNG, JPEG, TIFF, etc.) into a
+/// ``BGRAImage`` with a known pixel layout, suitable for quantization.
 public enum ImageDecode {
     public static func decodeBGRA8(from url: URL) throws -> BGRAImage {
         guard url.isFileURL else { throw ILBMError.unsupportedImage("Not a file URL: \(url)") }
@@ -33,9 +44,11 @@ public enum ImageDecode {
         let bytesPerRow = width * bytesPerPixel
         var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
 
+        // Render into sRGB regardless of the source profile so quantization operates
+        // in a consistent color space.
         let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        // Force a predictable pixel layout: BGRA8 premultiplied (matches common macOS pixel buffers).
-        // Byte layout in memory: B, G, R, A.
+
+        // premultipliedFirst + byteOrder32Little = BGRA8 in memory.
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)
             .union(.byteOrder32Little)
 
