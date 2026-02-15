@@ -31,7 +31,7 @@ final class QuantizeTests: XCTestCase {
         }
 
         let img = BGRAImage(width: w, height: h, bytesPerRow: bytesPerRow, pixels: pixels)
-        let (palette, _) = try Quantize.quantize(img, paletteSize: 16, dither: false)
+        let (palette, _) = try Quantize.quantize(img, paletteSize: 16, dither: .none)
 
         let hasRed = palette.contains { c in
             c.r > 200 && c.g < 80 && c.b < 80

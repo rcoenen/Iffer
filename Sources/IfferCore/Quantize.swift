@@ -43,21 +43,17 @@ public enum Quantize {
     /// - Parameters:
     ///   - img: Source image in BGRA8 premultiplied format.
     ///   - paletteSize: Must be a power of two in 2...256.
-    ///   - dither: Reserved for Floyd-Steinberg dithering (not yet implemented).
+    ///   - dither: Dithering method to apply during palette mapping.
     ///   - progress: Optional callback reporting 0.0→1.0 progress.
     /// - Returns: A palette of `paletteSize` RGB colors and a flat index array (width*height).
     public static func quantize(
         _ img: BGRAImage,
         paletteSize: Int,
-        dither: Bool,
+        dither: DitherMode,
         progress: (@Sendable (Double) -> Void)? = nil
     ) throws -> (palette: [RGB], indices: [UInt8]) {
         guard paletteSize >= 2, paletteSize <= 256, paletteSize.isPowerOfTwo else {
             throw ILBMError.invalidPaletteSize(paletteSize)
-        }
-        if dither {
-            // v1: keep it simple; add Floyd–Steinberg after core path is proven.
-            // We still accept the option but do not apply it yet.
         }
 
         progress?(0.0)
@@ -75,10 +71,30 @@ public enum Quantize {
         let palette = medianCutPalette(fromHistogram: hist, targetCount: paletteSize)
         progress?(0.6)
 
-        // Phase 3: Build LUT then map every pixel to its nearest palette entry (both parallel).
-        let indices = mapToPalette(img, palette: palette, progress: { q in
-            progress?(0.6 + 0.4 * q)
-        })
+        // Phase 3: Build 15-bit LUT mapping every color bin to its nearest palette entry (parallel).
+        let lut = makeBinToPaletteLUT(palette: palette)
+        progress?(0.7)
+
+        // Phase 4: Map pixels using the selected dithering method.
+        let indices: [UInt8]
+        switch dither {
+        case .none:
+            indices = mapToPaletteWithLUT(img, lut: lut, progress: { q in
+                progress?(0.7 + 0.3 * q)
+            })
+        case .floydSteinberg:
+            indices = mapWithFloydSteinberg(img, palette: palette, lut: lut, progress: { q in
+                progress?(0.7 + 0.3 * q)
+            })
+        case .bayer:
+            indices = mapWithBayerDither(img, paletteSize: paletteSize, lut: lut, progress: { q in
+                progress?(0.7 + 0.3 * q)
+            })
+        case .blueNoise:
+            indices = mapWithBlueNoiseDither(img, paletteSize: paletteSize, lut: lut, progress: { q in
+                progress?(0.7 + 0.3 * q)
+            })
+        }
         progress?(1.0)
         return (palette, indices)
     }
@@ -425,12 +441,11 @@ public enum Quantize {
 
     /// Map every pixel to its nearest palette entry using a precomputed 15-bit LUT.
     ///
-    /// After building the LUT (which itself is parallelized), the per-pixel mapping is
-    /// a simple table lookup — O(1) per pixel regardless of palette size. Rows are
+    /// Each pixel is mapped in O(1) via the LUT regardless of palette size. Rows are
     /// processed in parallel across available cores.
-    private static func mapToPalette(
+    private static func mapToPaletteWithLUT(
         _ img: BGRAImage,
-        palette: [RGB],
+        lut: [UInt8],
         progress: (@Sendable (Double) -> Void)? = nil
     ) -> [UInt8] {
         let w = img.width
@@ -440,10 +455,6 @@ public enum Quantize {
             progress?(1.0)
             return []
         }
-
-        // Build the LUT first (parallel over 32 red-channel slices).
-        let lut = makeBinToPaletteLUT(palette: palette)
-        progress?(0.5)
 
         var out = [UInt8](repeating: 0, count: w * h)
         let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
@@ -471,6 +482,339 @@ public enum Quantize {
                                 o.pointee = lutBase[bin]
                                 p += 4
                                 o += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        progress?(1.0)
+        return out
+    }
+
+    // MARK: - Floyd-Steinberg Dithering (serpentine, sequential)
+
+    /// Map pixels to palette entries using Floyd-Steinberg error diffusion with
+    /// serpentine (alternating left-right) scanning.
+    ///
+    /// For each pixel, the accumulated quantization error from previously processed
+    /// neighbors is added to the original color before finding the nearest palette
+    /// match via the LUT. The residual error (difference between the adjusted color
+    /// and the chosen palette color) is then distributed to four neighbors:
+    ///
+    ///            *    7/16
+    ///     3/16  5/16  1/16
+    ///
+    /// Serpentine scanning alternates direction each row (L→R on even rows, R→L on
+    /// odd rows) to avoid directional bias artifacts that appear as diagonal streaks.
+    ///
+    /// This method is inherently sequential (each pixel depends on its predecessors'
+    /// error contributions) so it cannot be parallelized across pixels.
+    private static func mapWithFloydSteinberg(
+        _ img: BGRAImage,
+        palette: [RGB],
+        lut: [UInt8],
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) -> [UInt8] {
+        let w = img.width
+        let h = img.height
+        if w <= 0 || h <= 0 { progress?(1.0); return [] }
+
+        var out = [UInt8](repeating: 0, count: w * h)
+
+        // Error buffers: two rows of 3-channel (R,G,B) error values.
+        // Padded by 1 pixel on each side to avoid boundary checks.
+        let errW = (w + 2) * 3
+        var errCurr = [Int16](repeating: 0, count: errW)
+        var errNext = [Int16](repeating: 0, count: errW)
+
+        let pixels = img.pixels
+        let bpr = img.bytesPerRow
+
+        for y in 0..<h {
+            let serpentine = (y & 1) != 0
+
+            // Clear next-row error buffer.
+            for i in 0..<errNext.count { errNext[i] = 0 }
+
+            if !serpentine {
+                // Left to right
+                for x in 0..<w {
+                    let srcOff = y * bpr + x * 4
+                    let ex = (x + 1) * 3  // +1 for left padding
+
+                    // Original pixel + accumulated error, clamped to [0, 255].
+                    let r = max(0, min(255, Int(pixels[srcOff + 2]) + Int(errCurr[ex])))
+                    let g = max(0, min(255, Int(pixels[srcOff + 1]) + Int(errCurr[ex + 1])))
+                    let b = max(0, min(255, Int(pixels[srcOff])     + Int(errCurr[ex + 2])))
+
+                    // Find nearest palette color via LUT.
+                    let bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+                    let idx = lut[bin]
+                    out[y * w + x] = idx
+
+                    // Compute error against the actual palette color (not the bin center).
+                    let pc = palette[Int(idx)]
+                    let er = r - Int(pc.r)
+                    let eg = g - Int(pc.g)
+                    let eb = b - Int(pc.b)
+
+                    // Distribute error to neighbors.
+                    // Right: 7/16
+                    let rx = (x + 2) * 3
+                    errCurr[rx]     += Int16((er * 7) >> 4)
+                    errCurr[rx + 1] += Int16((eg * 7) >> 4)
+                    errCurr[rx + 2] += Int16((eb * 7) >> 4)
+                    // Below-left: 3/16
+                    let blx = x * 3
+                    errNext[blx]     += Int16((er * 3) >> 4)
+                    errNext[blx + 1] += Int16((eg * 3) >> 4)
+                    errNext[blx + 2] += Int16((eb * 3) >> 4)
+                    // Below: 5/16
+                    let bx = (x + 1) * 3
+                    errNext[bx]     += Int16((er * 5) >> 4)
+                    errNext[bx + 1] += Int16((eg * 5) >> 4)
+                    errNext[bx + 2] += Int16((eb * 5) >> 4)
+                    // Below-right: 1/16
+                    let brx = (x + 2) * 3
+                    errNext[brx]     += Int16(er >> 4)
+                    errNext[brx + 1] += Int16(eg >> 4)
+                    errNext[brx + 2] += Int16(eb >> 4)
+                }
+            } else {
+                // Right to left (serpentine)
+                for x in stride(from: w - 1, through: 0, by: -1) {
+                    let srcOff = y * bpr + x * 4
+                    let ex = (x + 1) * 3
+
+                    let r = max(0, min(255, Int(pixels[srcOff + 2]) + Int(errCurr[ex])))
+                    let g = max(0, min(255, Int(pixels[srcOff + 1]) + Int(errCurr[ex + 1])))
+                    let b = max(0, min(255, Int(pixels[srcOff])     + Int(errCurr[ex + 2])))
+
+                    let bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+                    let idx = lut[bin]
+                    out[y * w + x] = idx
+
+                    let pc = palette[Int(idx)]
+                    let er = r - Int(pc.r)
+                    let eg = g - Int(pc.g)
+                    let eb = b - Int(pc.b)
+
+                    // Mirrored distribution for R→L scanning.
+                    // Left: 7/16
+                    let lx = x * 3
+                    errCurr[lx]     += Int16((er * 7) >> 4)
+                    errCurr[lx + 1] += Int16((eg * 7) >> 4)
+                    errCurr[lx + 2] += Int16((eb * 7) >> 4)
+                    // Below-right: 3/16
+                    let brx = (x + 2) * 3
+                    errNext[brx]     += Int16((er * 3) >> 4)
+                    errNext[brx + 1] += Int16((eg * 3) >> 4)
+                    errNext[brx + 2] += Int16((eb * 3) >> 4)
+                    // Below: 5/16
+                    let bx = (x + 1) * 3
+                    errNext[bx]     += Int16((er * 5) >> 4)
+                    errNext[bx + 1] += Int16((eg * 5) >> 4)
+                    errNext[bx + 2] += Int16((eb * 5) >> 4)
+                    // Below-left: 1/16
+                    let blx = x * 3
+                    errNext[blx]     += Int16(er >> 4)
+                    errNext[blx + 1] += Int16(eg >> 4)
+                    errNext[blx + 2] += Int16(eb >> 4)
+                }
+            }
+
+            // Advance: next row's error becomes current row's error.
+            swap(&errCurr, &errNext)
+
+            if y & 15 == 0 {
+                progress?(Double(y) / Double(h))
+            }
+        }
+
+        progress?(1.0)
+        return out
+    }
+
+    // MARK: - Bayer 8×8 Ordered Dithering (parallel)
+
+    /// Standard 8×8 Bayer threshold matrix (values 0–63).
+    ///
+    /// Each value represents the threshold at which a pixel at position (x%8, y%8)
+    /// should "round up" vs "round down" when choosing between two palette colors.
+    /// The recursive halftone pattern produces a pleasing crosshatch texture that
+    /// is characteristic of classic Amiga and early PC graphics.
+    private static let bayerMatrix8x8: [Int] = [
+         0, 32,  8, 40,  2, 34, 10, 42,
+        48, 16, 56, 24, 50, 18, 58, 26,
+        12, 44,  4, 36, 14, 46,  6, 38,
+        60, 28, 52, 20, 62, 30, 54, 22,
+         3, 35, 11, 43,  1, 33,  9, 41,
+        51, 19, 59, 27, 49, 17, 57, 25,
+        15, 47,  7, 39, 13, 45,  5, 37,
+        63, 31, 55, 23, 61, 29, 53, 21
+    ]
+
+    /// Map pixels to palette entries using Bayer 8×8 ordered dithering.
+    ///
+    /// For each pixel, a position-dependent bias from the Bayer threshold matrix is
+    /// added to the original color before LUT lookup. This deterministically pushes
+    /// pixels near color boundaries into the adjacent palette entry in a regular
+    /// pattern, creating the illusion of more colors.
+    ///
+    /// The bias amplitude (`spread`) scales inversely with palette size — fewer colors
+    /// means stronger dithering to compensate for the coarser quantization.
+    ///
+    /// Unlike Floyd-Steinberg, ordered dithering has no pixel dependencies, so rows
+    /// are processed in parallel across available CPU cores.
+    private static func mapWithBayerDither(
+        _ img: BGRAImage,
+        paletteSize: Int,
+        lut: [UInt8],
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) -> [UInt8] {
+        let w = img.width
+        let h = img.height
+        if w <= 0 || h <= 0 { progress?(1.0); return [] }
+
+        // Spread scales the Bayer threshold into a color bias.
+        // Larger palettes need less dithering; smaller ones need more.
+        let spread = max(16, 512 / max(1, paletteSize))
+
+        var out = [UInt8](repeating: 0, count: w * h)
+        let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
+
+        out.withUnsafeMutableBufferPointer { outBuf in
+            guard let outBaseSafe = outBuf.baseAddress else { return }
+            img.pixels.withUnsafeBufferPointer { srcBuf in
+                guard let srcBaseSafe = srcBuf.baseAddress else { return }
+                lut.withUnsafeBufferPointer { lutBuf in
+                    guard let lutBaseSafe = lutBuf.baseAddress else { return }
+                    nonisolated(unsafe) let outBase = outBaseSafe
+                    nonisolated(unsafe) let srcBase = srcBaseSafe
+                    nonisolated(unsafe) let lutBase = lutBaseSafe
+                    let bytesPerRow = img.bytesPerRow
+
+                    DispatchQueue.concurrentPerform(iterations: nThreads) { t in
+                        let yStart = t * h / nThreads
+                        let yEnd = (t + 1) * h / nThreads
+                        for y in yStart..<yEnd {
+                            let yMod = y & 7
+                            var p = srcBase + y * bytesPerRow
+                            var o = outBase + y * w
+                            for x in 0..<w {
+                                // Bayer bias: centered around 0, range [-spread/2, +spread/2).
+                                let threshold = bayerMatrix8x8[yMod * 8 + (x & 7)]
+                                let bias = (threshold - 32) * spread / 64
+
+                                // Add bias to original pixel and clamp.
+                                let r = max(0, min(255, Int(p[2]) + bias))
+                                let g = max(0, min(255, Int(p[1]) + bias))
+                                let b = max(0, min(255, Int(p[0]) + bias))
+
+                                let bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+                                o.pointee = lutBase[bin]
+                                p += 4
+                                o += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        progress?(1.0)
+        return out
+    }
+
+    // MARK: - Blue Noise Dithering (parallel)
+
+    /// 64×64 blue noise threshold texture, lazily generated from the R2
+    /// quasi-random sequence (Martin Roberts, 2018).
+    ///
+    /// The R2 sequence is based on the plastic constant and produces a
+    /// low-discrepancy 2D distribution — energy is concentrated at high
+    /// spatial frequencies, which is the defining property of blue noise.
+    /// This gives a smooth, organic dither pattern without the regular
+    /// crosshatch of Bayer or the graininess of white noise.
+    ///
+    /// The texture is generated once (64×64 = 4096 entries, each 0–63)
+    /// and tiled across the image. At typical Amiga resolutions the 64-pixel
+    /// repeat period is not perceptible.
+    private static let blueNoiseTexture64: [Int] = {
+        let n = 64
+        let g = 1.32471795724474602596  // plastic constant
+        let a1 = 1.0 / g               // ≈ 0.7549
+        let a2 = 1.0 / (g * g)         // ≈ 0.5698
+        var table = [Int](repeating: 0, count: n * n)
+        for y in 0..<n {
+            for x in 0..<n {
+                let v = 0.5 + a1 * Double(x) + a2 * Double(y)
+                let f = v - v.rounded(.down)  // fract(v), range [0, 1)
+                table[y * n + x] = min(63, Int(f * 64.0))
+            }
+        }
+        return table
+    }()
+
+    /// Map pixels to palette entries using blue noise ordered dithering.
+    ///
+    /// Works like Bayer dithering but substitutes the regular 8×8 threshold
+    /// matrix with a 64×64 blue noise texture derived from the R2 quasi-random
+    /// sequence. The result has no visible crosshatch pattern — instead the
+    /// dither appears as a smooth, organic texture similar to photographic grain.
+    ///
+    /// Like Bayer, this method has no pixel dependencies and is fully parallelized
+    /// across available CPU cores.
+    private static func mapWithBlueNoiseDither(
+        _ img: BGRAImage,
+        paletteSize: Int,
+        lut: [UInt8],
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) -> [UInt8] {
+        let w = img.width
+        let h = img.height
+        if w <= 0 || h <= 0 { progress?(1.0); return [] }
+
+        let spread = max(16, 512 / max(1, paletteSize))
+
+        var out = [UInt8](repeating: 0, count: w * h)
+        let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
+        let bnTexture = blueNoiseTexture64
+
+        out.withUnsafeMutableBufferPointer { outBuf in
+            guard let outBaseSafe = outBuf.baseAddress else { return }
+            img.pixels.withUnsafeBufferPointer { srcBuf in
+                guard let srcBaseSafe = srcBuf.baseAddress else { return }
+                lut.withUnsafeBufferPointer { lutBuf in
+                    guard let lutBaseSafe = lutBuf.baseAddress else { return }
+                    bnTexture.withUnsafeBufferPointer { bnBuf in
+                        guard let bnBaseSafe = bnBuf.baseAddress else { return }
+                        nonisolated(unsafe) let outBase = outBaseSafe
+                        nonisolated(unsafe) let srcBase = srcBaseSafe
+                        nonisolated(unsafe) let lutBase = lutBaseSafe
+                        nonisolated(unsafe) let bnBase = bnBaseSafe
+                        let bytesPerRow = img.bytesPerRow
+
+                        DispatchQueue.concurrentPerform(iterations: nThreads) { t in
+                            let yStart = t * h / nThreads
+                            let yEnd = (t + 1) * h / nThreads
+                            for y in yStart..<yEnd {
+                                let yMod = (y & 63) << 6  // (y % 64) * 64
+                                var p = srcBase + y * bytesPerRow
+                                var o = outBase + y * w
+                                for x in 0..<w {
+                                    let threshold = bnBase[yMod + (x & 63)]
+                                    let bias = (threshold - 32) * spread / 64
+
+                                    let r = max(0, min(255, Int(p[2]) + bias))
+                                    let g = max(0, min(255, Int(p[1]) + bias))
+                                    let b = max(0, min(255, Int(p[0]) + bias))
+
+                                    let bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+                                    o.pointee = lutBase[bin]
+                                    p += 4
+                                    o += 1
+                                }
                             }
                         }
                     }

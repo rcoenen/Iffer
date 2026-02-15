@@ -103,14 +103,22 @@ public enum AmigaResizeMode: String, CaseIterable, Sendable {
     case stretch = "Stretch"
 }
 
+/// Dithering method applied during color quantization.
+public enum DitherMode: String, CaseIterable, Sendable {
+    case none = "None"
+    case floydSteinberg = "Floyd-Steinberg"
+    case bayer = "Bayer 8×8"
+    case blueNoise = "Blue Noise"
+}
+
 /// Options controlling how the ILBM file is produced.
 public struct ILBMOptions: Sendable {
     /// Number of palette entries. Must be a power of two in 2...256.
     /// Determines the bitplane count: `nPlanes = paletteSize.trailingZeroBitCount`.
     public var paletteSize: Int
 
-    /// Whether to apply Floyd-Steinberg dithering (not yet implemented).
-    public var dither: Bool
+    /// Dithering method to apply during quantization.
+    public var dither: DitherMode
 
     /// When true, ensures the output is compatible with Deluxe Paint (no compression,
     /// palette padded to exactly 2^nPlanes entries, etc.).
@@ -139,7 +147,7 @@ public struct ILBMOptions: Sendable {
 
     public init(
         paletteSize: Int = 32,
-        dither: Bool = false,
+        dither: DitherMode = .none,
         deluxePaintCompatible: Bool = true,
         chipset: AmigaChipset = .aga,
         displayMode: AmigaDisplayMode = .lores,

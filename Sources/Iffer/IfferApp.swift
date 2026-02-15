@@ -37,7 +37,7 @@ private struct ContentView: View {
     @State private var statusTitle = "Drop a PNG or JPEG"
     @State private var statusDetail = "Nothing selected"
     @State private var deluxePaintCompatible = true
-    @State private var dither = false
+    @State private var dither: DitherMode = .none
     @State private var paletteSize = 256
     @State private var chipset: AmigaChipset = .aga
     @State private var screenPreset: ScreenPreset = .original
@@ -62,7 +62,12 @@ private struct ContentView: View {
 
             HStack(spacing: 16) {
                 Toggle("Deluxe Paint compatible", isOn: $deluxePaintCompatible)
-                Toggle("Dither (todo)", isOn: $dither)
+                Picker("Dither", selection: $dither) {
+                    ForEach(DitherMode.allCases, id: \.self) { d in
+                        Text(d.rawValue).tag(d)
+                    }
+                }
+                .frame(width: 180)
                 Picker("Palette", selection: $paletteSize) {
                     ForEach(availablePaletteSizes, id: \.self) { n in
                         Text("\(n) colors").tag(n)
