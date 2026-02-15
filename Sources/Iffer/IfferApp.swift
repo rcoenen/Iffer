@@ -144,7 +144,7 @@ private struct ContentView: View {
                 .onChange(of: screenPreset) { _ in clampPaletteToMode() }
                 .onChange(of: outputMode) { _ in clampPaletteToMode() }
 
-            ZStack {
+            ZStack(alignment: .topTrailing) {
                 if let previewImage {
                     Image(nsImage: previewImage)
                         .resizable()
@@ -158,6 +158,19 @@ private struct ContentView: View {
                                     lineWidth: 2
                                 )
                         )
+                    Button {
+                        self.previewImage = nil
+                        self.droppedURL = nil
+                        self.statusTitle = "Drop a PNG or JPEG"
+                        self.statusDetail = "Nothing selected"
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 20))
+                            .foregroundStyle(.white, .black.opacity(0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(8)
+                    .help("Clear image")
                 } else {
                     DropZone(isTargeted: $isTargeted) { url in
                         acceptDrop(url: url)
