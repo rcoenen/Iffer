@@ -32,12 +32,19 @@ public enum IfferConverter {
         options: ILBMOptions,
         progress: (@Sendable (Double) -> Void)? = nil
     ) throws -> Data {
+        let targetDims = options.resizeToScreen ? options.displayMode.typicalDimensions(standard: options.videoStandard) : nil
+
         // Clamp palette size to the selected chipset + display mode constraints.
         let maxColors = options.chipset.maxPaletteSize(for: options.displayMode)
         let paletteSize = min(options.paletteSize, maxColors)
 
         progress?(0.0)
-        let img = try ImageDecode.decodeBGRA8(from: inputURL)
+        let img = try ImageDecode.decodeBGRA8(
+            from: inputURL,
+            targetWidth: targetDims?.width,
+            targetHeight: targetDims?.height,
+            resizeMode: options.resizeMode
+        )
         progress?(0.1)
         let (palette, indices) = try Quantize.quantize(
             img,
@@ -50,9 +57,12 @@ public enum IfferConverter {
         progress?(0.8)
         let nPlanes = paletteSize.trailingZeroBitCount
         let ilbm = ILBMFile(width: img.width, height: img.height, nPlanes: nPlanes, palette: palette, indices: indices)
+        let pageDims = options.useStandardPageSize ? options.displayMode.typicalDimensions(standard: options.videoStandard) : nil
         let data = ilbm.encodeILBM(
             deluxePaintCompatible: options.deluxePaintCompatible,
             camgViewModes: options.writeCAMG ? options.displayMode.camgViewModes : nil,
+            pageWidth: pageDims?.width,
+            pageHeight: pageDims?.height,
             progress: { q in
             progress?(0.8 + 0.19 * q)
         })

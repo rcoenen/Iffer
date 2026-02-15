@@ -40,7 +40,9 @@ private struct ContentView: View {
     @State private var dither = false
     @State private var paletteSize = 256
     @State private var chipset: AmigaChipset = .aga
-    @State private var displayMode: AmigaDisplayMode = .lores
+    @State private var screenPreset: ScreenPreset = .original
+    @State private var videoStandard: AmigaVideoStandard = .pal
+    @State private var resizeMode: AmigaResizeMode = .fit
     @State private var writeCAMG = true
     @State private var isConverting = false
     @State private var progress = 0.0
@@ -77,17 +79,32 @@ private struct ContentView: View {
                 }
                 .frame(width: 140)
 
-                Picker("Screen", selection: $displayMode) {
-                    ForEach(AmigaDisplayMode.allCases, id: \.self) { m in
-                        Text(m.label).tag(m)
+                Picker("Screen", selection: $screenPreset) {
+                    ForEach(ScreenPreset.allCases, id: \.self) { p in
+                        Text(p.label(standard: videoStandard)).tag(p)
                     }
                 }
                 .frame(width: 320)
 
+                Picker("Video", selection: $videoStandard) {
+                    ForEach(AmigaVideoStandard.allCases, id: \.self) { v in
+                        Text(v.rawValue).tag(v)
+                    }
+                }
+                .frame(width: 100)
+
+                Picker("Resize", selection: $resizeMode) {
+                    ForEach(AmigaResizeMode.allCases, id: \.self) { r in
+                        Text(r.rawValue).tag(r)
+                    }
+                }
+                .frame(width: 120)
+                .disabled(screenPreset == .original)
+
                 Toggle("Write CAMG", isOn: $writeCAMG)
             }
             .onChange(of: chipset) { _ in clampPaletteToMode() }
-            .onChange(of: displayMode) { _ in clampPaletteToMode() }
+            .onChange(of: screenPreset) { _ in clampPaletteToMode() }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(statusTitle)
@@ -138,7 +155,11 @@ private struct ContentView: View {
             dither: dither,
             deluxePaintCompatible: deluxePaintCompatible,
             chipset: chipset,
-            displayMode: displayMode,
+            displayMode: effectiveDisplayMode,
+            videoStandard: videoStandard,
+            resizeToScreen: screenPreset != .original,
+            resizeMode: resizeMode,
+            useStandardPageSize: screenPreset != .original,
             writeCAMG: writeCAMG
         )
         Task.detached {
@@ -170,14 +191,52 @@ private struct ContentView: View {
     }
 
     private var availablePaletteSizes: [Int] {
-        let maxColors = chipset.maxPaletteSize(for: displayMode)
+        let maxColors = chipset.maxPaletteSize(for: effectiveDisplayMode)
         return [2, 4, 8, 16, 32, 64, 128, 256].filter { $0 <= maxColors }
     }
 
     private func clampPaletteToMode() {
-        let maxColors = chipset.maxPaletteSize(for: displayMode)
+        let maxColors = chipset.maxPaletteSize(for: effectiveDisplayMode)
         if paletteSize > maxColors {
             paletteSize = maxColors
+        }
+    }
+
+    private var effectiveDisplayMode: AmigaDisplayMode {
+        screenPreset.displayMode ?? .lores
+    }
+}
+
+private enum ScreenPreset: String, CaseIterable, Hashable {
+    case original = "Keep original size"
+    case lores = "Low Res"
+    case hires = "High Res"
+    case loresInterlace = "Low Res Interlace"
+    case hiresInterlace = "High Res Interlace"
+
+    var displayMode: AmigaDisplayMode? {
+        switch self {
+        case .original:
+            return nil
+        case .lores:
+            return .lores
+        case .hires:
+            return .hires
+        case .loresInterlace:
+            return .loresInterlace
+        case .hiresInterlace:
+            return .hiresInterlace
+        }
+    }
+
+    func label(standard: AmigaVideoStandard) -> String {
+        switch self {
+        case .original:
+            return "Keep original size"
+        default:
+            guard let mode = displayMode else { return rawValue }
+            let d = mode.typicalDimensions(standard: standard)
+            return "\(rawValue) (\(d.width)x\(d.height) \(standard.rawValue))"
         }
     }
 }

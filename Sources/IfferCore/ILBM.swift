@@ -69,6 +69,38 @@ public enum AmigaDisplayMode: String, CaseIterable, Sendable {
             return 0x8000 | 0x0004
         }
     }
+
+    public func typicalDimensions(standard: AmigaVideoStandard) -> (width: Int, height: Int) {
+        switch (self, standard) {
+        case (.lores, .pal):
+            return (320, 256)
+        case (.lores, .ntsc):
+            return (320, 200)
+        case (.hires, .pal):
+            return (640, 256)
+        case (.hires, .ntsc):
+            return (640, 200)
+        case (.loresInterlace, .pal):
+            return (320, 512)
+        case (.loresInterlace, .ntsc):
+            return (320, 400)
+        case (.hiresInterlace, .pal):
+            return (640, 512)
+        case (.hiresInterlace, .ntsc):
+            return (640, 400)
+        }
+    }
+}
+
+public enum AmigaVideoStandard: String, CaseIterable, Sendable {
+    case pal = "PAL"
+    case ntsc = "NTSC"
+}
+
+public enum AmigaResizeMode: String, CaseIterable, Sendable {
+    case fit = "Fit"
+    case fill = "Fill"
+    case stretch = "Stretch"
 }
 
 /// Options controlling how the ILBM file is produced.
@@ -90,6 +122,18 @@ public struct ILBMOptions: Sendable {
     /// Display mode flags written as a CAMG chunk (helps Amiga tools/viewers choose the right mode).
     public var displayMode: AmigaDisplayMode
 
+    public var videoStandard: AmigaVideoStandard
+
+    /// If true, resizes the decoded image to the selected mode's typical dimensions before quantization.
+    public var resizeToScreen: Bool
+
+    /// Resizing strategy when `resizeToScreen` is enabled.
+    public var resizeMode: AmigaResizeMode
+
+    /// If true, writes BMHD pageWidth/pageHeight using the selected mode's typical dimensions.
+    /// This can help some Amiga tools/viewers even when the image itself is not resized.
+    public var useStandardPageSize: Bool
+
     /// Whether to write the CAMG chunk at all.
     public var writeCAMG: Bool
 
@@ -99,6 +143,10 @@ public struct ILBMOptions: Sendable {
         deluxePaintCompatible: Bool = true,
         chipset: AmigaChipset = .aga,
         displayMode: AmigaDisplayMode = .lores,
+        videoStandard: AmigaVideoStandard = .pal,
+        resizeToScreen: Bool = false,
+        resizeMode: AmigaResizeMode = .fit,
+        useStandardPageSize: Bool = true,
         writeCAMG: Bool = true
     ) {
         self.paletteSize = paletteSize
@@ -106,6 +154,10 @@ public struct ILBMOptions: Sendable {
         self.deluxePaintCompatible = deluxePaintCompatible
         self.chipset = chipset
         self.displayMode = displayMode
+        self.videoStandard = videoStandard
+        self.resizeToScreen = resizeToScreen
+        self.resizeMode = resizeMode
+        self.useStandardPageSize = useStandardPageSize
         self.writeCAMG = writeCAMG
     }
 }
@@ -165,10 +217,12 @@ public struct ILBMFile {
     public func encodeILBM(
         deluxePaintCompatible: Bool,
         camgViewModes: UInt32? = nil,
+        pageWidth: Int? = nil,
+        pageHeight: Int? = nil,
         progress: (@Sendable (Double) -> Void)? = nil
     ) -> Data {
         progress?(0.0)
-        let bmhd = encodeBMHD(deluxePaintCompatible: deluxePaintCompatible)
+        let bmhd = encodeBMHD(deluxePaintCompatible: deluxePaintCompatible, pageWidth: pageWidth, pageHeight: pageHeight)
         progress?(0.1)
         let camg = camgViewModes.map(encodeCAMG(viewModes:))
         let cmap = encodeCMAP(deluxePaintCompatible: deluxePaintCompatible)
@@ -198,7 +252,7 @@ public struct ILBMFile {
 
     /// Encode the 20-byte BMHD (bitmap header) chunk payload.
     /// See Amiga ROM Kernel Reference Manual for the field layout.
-    private func encodeBMHD(deluxePaintCompatible: Bool) -> Data {
+    private func encodeBMHD(deluxePaintCompatible: Bool, pageWidth: Int?, pageHeight: Int?) -> Data {
         var w = DataWriter()
         w.writeUInt16BE(UInt16(width))   // w
         w.writeUInt16BE(UInt16(height))  // h
@@ -211,8 +265,8 @@ public struct ILBMFile {
         w.writeUInt16BE(0)               // transparentColor
         w.writeUInt8(1)                  // xAspect
         w.writeUInt8(1)                  // yAspect
-        w.writeInt16BE(Int16(width))     // pageWidth
-        w.writeInt16BE(Int16(height))    // pageHeight
+        w.writeInt16BE(Int16(pageWidth ?? width))     // pageWidth
+        w.writeInt16BE(Int16(pageHeight ?? height))    // pageHeight
         return w.data
     }
 

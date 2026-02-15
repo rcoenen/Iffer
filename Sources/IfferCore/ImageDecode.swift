@@ -37,7 +37,12 @@ public struct BGRAImage: Sendable {
 /// Decodes any CoreGraphics-supported image format (PNG, JPEG, TIFF, etc.) into a
 /// ``BGRAImage`` with a known pixel layout, suitable for quantization.
 public enum ImageDecode {
-    public static func decodeBGRA8(from url: URL) throws -> BGRAImage {
+    public static func decodeBGRA8(
+        from url: URL,
+        targetWidth: Int? = nil,
+        targetHeight: Int? = nil,
+        resizeMode: AmigaResizeMode = .fit
+    ) throws -> BGRAImage {
         guard url.isFileURL else { throw ILBMError.unsupportedImage("Not a file URL: \(url)") }
 
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
@@ -47,8 +52,10 @@ public enum ImageDecode {
             throw ILBMError.imageDecodeFailed
         }
 
-        let width = cg.width
-        let height = cg.height
+        let srcWidth = cg.width
+        let srcHeight = cg.height
+        let width = max(1, targetWidth ?? srcWidth)
+        let height = max(1, targetHeight ?? srcHeight)
         let bytesPerPixel = 4
         let bytesPerRow = width * bytesPerPixel
         var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
@@ -77,7 +84,32 @@ public enum ImageDecode {
 
             ctx.interpolationQuality = .high
             ctx.setBlendMode(.copy)
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            let drawRect: CGRect = {
+                if srcWidth == width && srcHeight == height {
+                    return CGRect(x: 0, y: 0, width: width, height: height)
+                }
+
+                let tw = CGFloat(width), th = CGFloat(height)
+                let sw = CGFloat(srcWidth), sh = CGFloat(srcHeight)
+
+                switch resizeMode {
+                case .stretch:
+                    return CGRect(x: 0, y: 0, width: tw, height: th)
+                case .fit:
+                    let scale = min(tw / sw, th / sh)
+                    let dw = sw * scale
+                    let dh = sh * scale
+                    return CGRect(x: (tw - dw) / 2.0, y: (th - dh) / 2.0, width: dw, height: dh)
+                case .fill:
+                    let scale = max(tw / sw, th / sh)
+                    let dw = sw * scale
+                    let dh = sh * scale
+                    return CGRect(x: (tw - dw) / 2.0, y: (th - dh) / 2.0, width: dw, height: dh)
+                }
+            }()
+
+            ctx.draw(cg, in: drawRect)
         }
 
         return BGRAImage(width: width, height: height, bytesPerRow: bytesPerRow, pixels: pixels)
