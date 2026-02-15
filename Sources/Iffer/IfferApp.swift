@@ -39,6 +39,9 @@ private struct ContentView: View {
     @State private var deluxePaintCompatible = true
     @State private var dither = false
     @State private var paletteSize = 256
+    @State private var chipset: AmigaChipset = .aga
+    @State private var displayMode: AmigaDisplayMode = .lores
+    @State private var writeCAMG = true
     @State private var isConverting = false
     @State private var progress = 0.0
 
@@ -59,12 +62,32 @@ private struct ContentView: View {
                 Toggle("Deluxe Paint compatible", isOn: $deluxePaintCompatible)
                 Toggle("Dither (todo)", isOn: $dither)
                 Picker("Palette", selection: $paletteSize) {
-                    ForEach([2, 4, 8, 16, 32, 64, 128, 256], id: \.self) { n in
+                    ForEach(availablePaletteSizes, id: \.self) { n in
                         Text("\(n) colors").tag(n)
                     }
                 }
                 .frame(width: 140)
             }
+
+            HStack(spacing: 16) {
+                Picker("Chipset", selection: $chipset) {
+                    ForEach(AmigaChipset.allCases, id: \.self) { c in
+                        Text(c.rawValue).tag(c)
+                    }
+                }
+                .frame(width: 140)
+
+                Picker("Screen", selection: $displayMode) {
+                    ForEach(AmigaDisplayMode.allCases, id: \.self) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .frame(width: 200)
+
+                Toggle("Write CAMG", isOn: $writeCAMG)
+            }
+            .onChange(of: chipset) { _ in clampPaletteToMode() }
+            .onChange(of: displayMode) { _ in clampPaletteToMode() }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(statusTitle)
@@ -110,7 +133,14 @@ private struct ContentView: View {
         statusTitle = "Converting..."
         statusDetail = url.path
 
-        let opts = ILBMOptions(paletteSize: paletteSize, dither: dither, deluxePaintCompatible: deluxePaintCompatible)
+        let opts = ILBMOptions(
+            paletteSize: paletteSize,
+            dither: dither,
+            deluxePaintCompatible: deluxePaintCompatible,
+            chipset: chipset,
+            displayMode: displayMode,
+            writeCAMG: writeCAMG
+        )
         Task.detached {
             do {
                 let data = try IfferConverter.convertImage(at: url, options: opts, progress: { p in
@@ -136,6 +166,18 @@ private struct ContentView: View {
                     statusDetail = String(describing: error)
                 }
             }
+        }
+    }
+
+    private var availablePaletteSizes: [Int] {
+        let maxColors = chipset.maxPaletteSize(for: displayMode)
+        return [2, 4, 8, 16, 32, 64, 128, 256].filter { $0 <= maxColors }
+    }
+
+    private func clampPaletteToMode() {
+        let maxColors = chipset.maxPaletteSize(for: displayMode)
+        if paletteSize > maxColors {
+            paletteSize = maxColors
         }
     }
 }

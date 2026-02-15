@@ -10,6 +10,51 @@
 
 import Foundation
 
+/// Target Amiga chipset/profile for compatibility constraints.
+public enum AmigaChipset: String, CaseIterable, Sendable {
+    case ecsOcs = "ECS/OCS"
+    case aga = "AGA"
+
+    /// Maximum palette size (colors) supported for the given display mode, assuming classic bitplane screens.
+    public func maxPaletteSize(for mode: AmigaDisplayMode) -> Int {
+        switch self {
+        case .aga:
+            return 256
+        case .ecsOcs:
+            // Classic constraints: lores up to 6 planes (64 colors), hires up to 4 planes (16 colors).
+            switch mode {
+            case .lores, .loresInterlace:
+                return 64
+            case .hires, .hiresInterlace:
+                return 16
+            }
+        }
+    }
+}
+
+/// Display mode bits written to the CAMG chunk (classic viewport mode flags).
+public enum AmigaDisplayMode: String, CaseIterable, Sendable {
+    case lores = "Low Res"
+    case hires = "High Res"
+    case loresInterlace = "Low Res Interlace"
+    case hiresInterlace = "High Res Interlace"
+
+    // Classic ViewPort->Modes flags stored in CAMG for ILBM.
+    // HIRES = 0x8000, LACE = 0x0004 (standard Amiga conventions).
+    public var camgViewModes: UInt32 {
+        switch self {
+        case .lores:
+            return 0x0000
+        case .hires:
+            return 0x8000
+        case .loresInterlace:
+            return 0x0004
+        case .hiresInterlace:
+            return 0x8000 | 0x0004
+        }
+    }
+}
+
 /// Options controlling how the ILBM file is produced.
 public struct ILBMOptions: Sendable {
     /// Number of palette entries. Must be a power of two in 2...256.
@@ -23,10 +68,29 @@ public struct ILBMOptions: Sendable {
     /// palette padded to exactly 2^nPlanes entries, etc.).
     public var deluxePaintCompatible: Bool
 
-    public init(paletteSize: Int = 32, dither: Bool = false, deluxePaintCompatible: Bool = true) {
+    /// Chipset/profile constraints used to clamp palette sizes for classic compatibility.
+    public var chipset: AmigaChipset
+
+    /// Display mode flags written as a CAMG chunk (helps Amiga tools/viewers choose the right mode).
+    public var displayMode: AmigaDisplayMode
+
+    /// Whether to write the CAMG chunk at all.
+    public var writeCAMG: Bool
+
+    public init(
+        paletteSize: Int = 32,
+        dither: Bool = false,
+        deluxePaintCompatible: Bool = true,
+        chipset: AmigaChipset = .aga,
+        displayMode: AmigaDisplayMode = .lores,
+        writeCAMG: Bool = true
+    ) {
         self.paletteSize = paletteSize
         self.dither = dither
         self.deluxePaintCompatible = deluxePaintCompatible
+        self.chipset = chipset
+        self.displayMode = displayMode
+        self.writeCAMG = writeCAMG
     }
 }
 
@@ -84,11 +148,13 @@ public struct ILBMFile {
     /// Encode the image as a complete IFF FORM "ILBM" blob, ready to write to disk.
     public func encodeILBM(
         deluxePaintCompatible: Bool,
+        camgViewModes: UInt32? = nil,
         progress: (@Sendable (Double) -> Void)? = nil
     ) -> Data {
         progress?(0.0)
         let bmhd = encodeBMHD(deluxePaintCompatible: deluxePaintCompatible)
         progress?(0.1)
+        let camg = camgViewModes.map(encodeCAMG(viewModes:))
         let cmap = encodeCMAP(deluxePaintCompatible: deluxePaintCompatible)
         progress?(0.2)
         let body = encodeBODY(progress: { q in
@@ -96,11 +162,22 @@ public struct ILBMFile {
             progress?(0.2 + 0.8 * q)
         })
         progress?(1.0)
-        return IFF.makeFORM(formType: "ILBM", chunks: [
+        var chunks: [Data] = [
             IFF.makeChunk(id: "BMHD", payload: bmhd),
-            IFF.makeChunk(id: "CMAP", payload: cmap),
-            IFF.makeChunk(id: "BODY", payload: body),
-        ])
+        ]
+        if let camg {
+            chunks.append(IFF.makeChunk(id: "CAMG", payload: camg))
+        }
+        chunks.append(IFF.makeChunk(id: "CMAP", payload: cmap))
+        chunks.append(IFF.makeChunk(id: "BODY", payload: body))
+        return IFF.makeFORM(formType: "ILBM", chunks: chunks)
+    }
+
+    /// Encode the CAMG chunk payload (4-byte big-endian viewport mode flags).
+    private func encodeCAMG(viewModes: UInt32) -> Data {
+        var w = DataWriter()
+        w.writeUInt32BE(viewModes)
+        return w.data
     }
 
     /// Encode the 20-byte BMHD (bitmap header) chunk payload.
