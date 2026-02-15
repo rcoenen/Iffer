@@ -144,33 +144,38 @@ private struct ContentView: View {
                 .onChange(of: screenPreset) { _ in clampPaletteToMode() }
                 .onChange(of: outputMode) { _ in clampPaletteToMode() }
 
-            ZStack(alignment: .topTrailing) {
+            ZStack {
                 if let previewImage {
-                    Image(nsImage: previewImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, minHeight: 180)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(
-                                    isTargeted ? Color.accentColor.opacity(0.9) : Color.clear,
-                                    lineWidth: 2
-                                )
-                        )
-                    Button {
-                        self.previewImage = nil
-                        self.droppedURL = nil
-                        self.statusTitle = "Drop a PNG or JPEG"
-                        self.statusDetail = "Nothing selected"
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 20))
-                            .foregroundStyle(.white, .black.opacity(0.5))
+                    HStack {
+                        Spacer()
+                        Image(nsImage: previewImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(alignment: .topTrailing) {
+                                Button {
+                                    self.previewImage = nil
+                                    self.droppedURL = nil
+                                    self.statusTitle = "Drop a PNG or JPEG"
+                                    self.statusDetail = "Nothing selected"
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 20))
+                                        .foregroundStyle(.white, .black.opacity(0.5))
+                                }
+                                .buttonStyle(.plain)
+                                .padding(6)
+                                .help("Clear image")
+                            }
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(
+                                        isTargeted ? Color.accentColor.opacity(0.9) : Color.clear,
+                                        lineWidth: 2
+                                    )
+                            )
+                        Spacer()
                     }
-                    .buttonStyle(.plain)
-                    .padding(8)
-                    .help("Clear image")
                 } else {
                     DropZone(isTargeted: $isTargeted) { url in
                         acceptDrop(url: url)
