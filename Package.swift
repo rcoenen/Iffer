@@ -14,7 +14,8 @@ let package = Package(
         ),
         .executableTarget(
             name: "Iffer",
-            dependencies: ["IfferCore"]
+            dependencies: ["IfferCore"],
+            resources: [.process("Resources")]
         ),
         .testTarget(
             name: "IfferCoreTests",

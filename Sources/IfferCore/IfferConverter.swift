@@ -32,7 +32,18 @@ public enum IfferConverter {
         options: ILBMOptions,
         progress: (@Sendable (Double) -> Void)? = nil
     ) throws -> Data {
-        let targetDims = options.resizeToScreen ? options.displayMode.typicalDimensions(standard: options.videoStandard) : nil
+        var targetDims = options.resizeToScreen ? options.displayMode.typicalDimensions(standard: options.videoStandard) : nil
+
+        // Amiga display modes are always landscape (width ≥ height). If the user
+        // chose "Keep original size" but the source image is portrait, force resize
+        // to the selected display mode's standard dimensions instead of producing
+        // an impossible portrait ILBM. Skipped in Custom IFF mode where portrait is fine.
+        if targetDims == nil && options.enforcePortraitGuard {
+            let srcDims = try ImageDecode.probeImageDimensions(from: inputURL)
+            if srcDims.height > srcDims.width {
+                targetDims = options.displayMode.typicalDimensions(standard: options.videoStandard)
+            }
+        }
 
         // Clamp palette size to the selected chipset + display mode constraints.
         let maxColors = options.chipset.maxPaletteSize(for: options.displayMode)
@@ -46,17 +57,36 @@ public enum IfferConverter {
             resizeMode: options.resizeMode
         )
         progress?(0.1)
-        let (palette, indices) = try Quantize.quantize(
-            img,
-            paletteSize: paletteSize,
-            dither: options.dither,
-            progress: { q in
-                progress?(0.1 + 0.7 * q)
-            }
-        )
-        progress?(0.8)
-        let nPlanes = paletteSize.trailingZeroBitCount
-        let ilbm = ILBMFile(width: img.width, height: img.height, nPlanes: nPlanes, palette: palette, indices: indices)
+
+        let ilbm: ILBMFile
+
+        if options.trueColor {
+            // 24-bit direct color: convert BGRA pixels to RGB byte array,
+            // skip quantization entirely — no palette, no dithering.
+            let rgbPixels = bgraToRGB(img)
+            progress?(0.8)
+            ilbm = ILBMFile(
+                width: img.width, height: img.height,
+                nPlanes: 24,
+                palette: [],
+                indices: [],
+                directRGB: rgbPixels
+            )
+        } else {
+            // Indexed path: quantize to a fixed palette, then map pixels to indices.
+            let (palette, indices) = try Quantize.quantize(
+                img,
+                paletteSize: paletteSize,
+                dither: options.dither,
+                progress: { q in
+                    progress?(0.1 + 0.7 * q)
+                }
+            )
+            progress?(0.8)
+            let nPlanes = paletteSize.trailingZeroBitCount
+            ilbm = ILBMFile(width: img.width, height: img.height, nPlanes: nPlanes, palette: palette, indices: indices)
+        }
+
         let pageDims = options.useStandardPageSize ? options.displayMode.typicalDimensions(standard: options.videoStandard) : nil
         let data = ilbm.encodeILBM(
             deluxePaintCompatible: options.deluxePaintCompatible,
@@ -68,5 +98,27 @@ public enum IfferConverter {
         })
         progress?(0.99)
         return data
+    }
+
+    /// Convert BGRA8 pixel buffer to a flat R,G,B byte array.
+    ///
+    /// The source BGRAImage stores pixels as B,G,R,A (4 bytes each) with
+    /// possible stride padding at the end of each row. This helper strips
+    /// the alpha channel and reorders to R,G,B (3 bytes per pixel).
+    private static func bgraToRGB(_ img: BGRAImage) -> [UInt8] {
+        var rgb = [UInt8](repeating: 0, count: img.width * img.height * 3)
+        var dst = 0
+        for y in 0..<img.height {
+            let rowStart = y * img.bytesPerRow
+            for x in 0..<img.width {
+                let src = rowStart + x * 4
+                // BGRA layout: [0]=B, [1]=G, [2]=R, [3]=A → emit R, G, B
+                rgb[dst]     = img.pixels[src + 2]  // R
+                rgb[dst + 1] = img.pixels[src + 1]  // G
+                rgb[dst + 2] = img.pixels[src]      // B
+                dst += 3
+            }
+        }
+        return rgb
     }
 }

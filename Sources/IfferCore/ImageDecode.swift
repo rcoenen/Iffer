@@ -37,6 +37,20 @@ public struct BGRAImage: Sendable {
 /// Decodes any CoreGraphics-supported image format (PNG, JPEG, TIFF, etc.) into a
 /// ``BGRAImage`` with a known pixel layout, suitable for quantization.
 public enum ImageDecode {
+
+    /// Read the pixel dimensions of an image without fully decoding it.
+    /// Used by the converter to detect portrait orientation before committing to decode.
+    public static func probeImageDimensions(from url: URL) throws -> (width: Int, height: Int) {
+        guard url.isFileURL else { throw ILBMError.unsupportedImage("Not a file URL: \(url)") }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else {
+            throw ILBMError.imageDecodeFailed
+        }
+        return (w, h)
+    }
+
     public static func decodeBGRA8(
         from url: URL,
         targetWidth: Int? = nil,

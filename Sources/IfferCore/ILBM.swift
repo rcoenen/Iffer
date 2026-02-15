@@ -23,7 +23,7 @@ public enum AmigaChipset: String, CaseIterable, Sendable {
         case .ecsOcs:
             // Classic constraints: lores up to 6 planes (64 colors), hires up to 4 planes (16 colors).
             switch mode {
-            case .lores, .loresInterlace:
+            case .lores:
                 return 64
             case .hires, .hiresInterlace:
                 return 16
@@ -33,25 +33,24 @@ public enum AmigaChipset: String, CaseIterable, Sendable {
 }
 
 /// Display mode bits written to the CAMG chunk (classic viewport mode flags).
+///
+/// All supported modes produce landscape output (width > height). Low Res Interlace
+/// is excluded because its pixel dimensions (320×512 PAL, 320×400 NTSC) are portrait,
+/// which no Amiga display mode can actually show as portrait.
 public enum AmigaDisplayMode: String, CaseIterable, Sendable {
     case lores = "Low Res"
     case hires = "High Res"
-    case loresInterlace = "Low Res Interlace"
     case hiresInterlace = "High Res Interlace"
 
     /// Human-readable label including typical classic Amiga screen dimensions.
-    ///
-    /// Note: ILBM images can be any size; these are the conventional screen sizes.
     public var label: String {
         switch self {
         case .lores:
-            return "Low Res (320x256 PAL / 320x200 NTSC)"
+            return "Low Res (320×256 PAL / 320×200 NTSC)"
         case .hires:
-            return "High Res (640x256 PAL / 640x200 NTSC)"
-        case .loresInterlace:
-            return "Low Res Interlace (320x512 PAL / 320x400 NTSC)"
+            return "High Res (640×256 PAL / 640×200 NTSC)"
         case .hiresInterlace:
-            return "High Res Interlace (640x512 PAL / 640x400 NTSC)"
+            return "High Res Interlace (640×512 PAL / 640×400 NTSC)"
         }
     }
 
@@ -63,8 +62,6 @@ public enum AmigaDisplayMode: String, CaseIterable, Sendable {
             return 0x0000
         case .hires:
             return 0x8000
-        case .loresInterlace:
-            return 0x0004
         case .hiresInterlace:
             return 0x8000 | 0x0004
         }
@@ -80,10 +77,6 @@ public enum AmigaDisplayMode: String, CaseIterable, Sendable {
             return (640, 256)
         case (.hires, .ntsc):
             return (640, 200)
-        case (.loresInterlace, .pal):
-            return (320, 512)
-        case (.loresInterlace, .ntsc):
-            return (320, 400)
         case (.hiresInterlace, .pal):
             return (640, 512)
         case (.hiresInterlace, .ntsc):
@@ -145,6 +138,15 @@ public struct ILBMOptions: Sendable {
     /// Whether to write the CAMG chunk at all.
     public var writeCAMG: Bool
 
+    /// When true, portrait source images are force-resized to landscape Amiga dimensions.
+    /// Set to false for custom IFF output where portrait is acceptable.
+    public var enforcePortraitGuard: Bool
+
+    /// When true, encodes 24-bit direct color (no palette, 24 bitplanes).
+    /// Quantization is skipped entirely — raw RGB pixel data is packed into
+    /// planes 0–7 (Red), 8–15 (Green), 16–23 (Blue).
+    public var trueColor: Bool
+
     public init(
         paletteSize: Int = 32,
         dither: DitherMode = .none,
@@ -155,7 +157,9 @@ public struct ILBMOptions: Sendable {
         resizeToScreen: Bool = false,
         resizeMode: AmigaResizeMode = .fit,
         useStandardPageSize: Bool = true,
-        writeCAMG: Bool = true
+        writeCAMG: Bool = true,
+        enforcePortraitGuard: Bool = true,
+        trueColor: Bool = false
     ) {
         self.paletteSize = paletteSize
         self.dither = dither
@@ -167,6 +171,8 @@ public struct ILBMOptions: Sendable {
         self.resizeMode = resizeMode
         self.useStandardPageSize = useStandardPageSize
         self.writeCAMG = writeCAMG
+        self.enforcePortraitGuard = enforcePortraitGuard
+        self.trueColor = trueColor
     }
 }
 
@@ -210,15 +216,21 @@ public struct ILBMFile {
     public var width: Int
     public var height: Int
     public var nPlanes: Int
-    public var palette: [RGB]    // length == 2^nPlanes
-    public var indices: [UInt8]  // width*height, each in 0..<palette.count
+    public var palette: [RGB]    // length == 2^nPlanes (unused for 24-bit direct color)
+    public var indices: [UInt8]  // width*height, each in 0..<palette.count (unused for 24-bit)
 
-    public init(width: Int, height: Int, nPlanes: Int, palette: [RGB], indices: [UInt8]) {
+    /// For 24-bit true color mode: raw RGB pixel data, 3 bytes per pixel
+    /// (R, G, B, R, G, B, ...), width*height*3 total bytes.
+    /// When set, indices and palette are ignored; nPlanes must be 24.
+    public var directRGB: [UInt8]?
+
+    public init(width: Int, height: Int, nPlanes: Int, palette: [RGB], indices: [UInt8], directRGB: [UInt8]? = nil) {
         self.width = width
         self.height = height
         self.nPlanes = nPlanes
         self.palette = palette
         self.indices = indices
+        self.directRGB = directRGB
     }
 
     /// Encode the image as a complete IFF FORM "ILBM" blob, ready to write to disk.
@@ -233,7 +245,6 @@ public struct ILBMFile {
         let bmhd = encodeBMHD(deluxePaintCompatible: deluxePaintCompatible, pageWidth: pageWidth, pageHeight: pageHeight)
         progress?(0.1)
         let camg = camgViewModes.map(encodeCAMG(viewModes:))
-        let cmap = encodeCMAP(deluxePaintCompatible: deluxePaintCompatible)
         progress?(0.2)
         let body = encodeBODY(progress: { q in
             // BODY is the bulk of work here.
@@ -246,7 +257,11 @@ public struct ILBMFile {
         if let camg {
             chunks.append(IFF.makeChunk(id: "CAMG", payload: camg))
         }
-        chunks.append(IFF.makeChunk(id: "CMAP", payload: cmap))
+        // 24-bit direct color has no palette — skip CMAP entirely.
+        if directRGB == nil {
+            let cmap = encodeCMAP(deluxePaintCompatible: deluxePaintCompatible)
+            chunks.append(IFF.makeChunk(id: "CMAP", payload: cmap))
+        }
         chunks.append(IFF.makeChunk(id: "BODY", payload: body))
         return IFF.makeFORM(formType: "ILBM", chunks: chunks)
     }
@@ -300,7 +315,14 @@ public struct ILBMFile {
         return w.data
     }
 
-    /// Encode the BODY chunk: convert chunky palette indices into interleaved bitplane data.
+    /// Encode the BODY chunk: convert pixel data into interleaved bitplane data.
+    ///
+    /// Supports two modes:
+    /// - **Indexed** (`directRGB == nil`): each pixel is a palette index (0–255) spread
+    ///   across 1–8 bitplanes.
+    /// - **24-bit direct color** (`directRGB != nil`): each pixel is a 24-bit RGB value
+    ///   packed as `R | (G << 8) | (B << 16)`, spread across 24 bitplanes:
+    ///   planes 0–7 = Red, 8–15 = Green, 16–23 = Blue.
     ///
     /// ## Layout
     ///
@@ -315,10 +337,17 @@ public struct ILBMFile {
     /// ## 8-pixel batching
     ///
     /// Since each byte in a bitplane row packs 8 horizontal pixels, we process pixels
-    /// in groups of 8. For each group, we gather 8 palette indices and extract the
-    /// relevant bit for each plane using arithmetic shifts — no conditional branches
-    /// in the inner loop.
+    /// in groups of 8. For each group, we extract the relevant bit for each plane using
+    /// arithmetic shifts — no conditional branches in the inner loop.
     private func encodeBODY(progress: (@Sendable (Double) -> Void)? = nil) -> Data {
+        if let rgb = directRGB {
+            return encodeBODYDirectColor(rgb: rgb, progress: progress)
+        }
+        return encodeBODYIndexed(progress: progress)
+    }
+
+    /// Indexed path: pack palette indices into bitplanes.
+    private func encodeBODYIndexed(progress: (@Sendable (Double) -> Void)? = nil) -> Data {
         precondition(indices.count == width * height)
 
         if width <= 0 || height <= 0 {
@@ -326,13 +355,8 @@ public struct ILBMFile {
             return Data()
         }
 
-        // Each bitplane row is word-aligned (even byte count).
         let bytesPerPlaneRow = ((width + 15) / 16) * 2
-
-        // Total bytes per scanline across all planes.
         let rowStride = nPlanes * bytesPerPlaneRow
-
-        // Copy struct fields into locals so the concurrent closure doesn't capture `self`.
         let w = width
         let h = height
         let nP = nPlanes
@@ -345,8 +369,6 @@ public struct ILBMFile {
             memset(dst, 0, h * rowStride)
 
             localIndices.withUnsafeBufferPointer { idxBuf in
-                // nonisolated(unsafe): pointers are safe here because each thread writes
-                // to disjoint row ranges and reads from shared immutable data.
                 nonisolated(unsafe) let dstPtr = dst
                 guard let idxBaseSafe = idxBuf.baseAddress else { return }
                 nonisolated(unsafe) let idxBase = idxBaseSafe
@@ -362,9 +384,6 @@ public struct ILBMFile {
                         let fullBytes = w / 8
                         let remainder = w & 7
 
-                        // Main loop: process 8 pixels → 1 byte per plane.
-                        // For each group of 8 palette indices, extract bit `plane` from
-                        // each index and pack them MSB-first into a single byte.
                         for xByte in 0..<fullBytes {
                             let xBase = xByte * 8
                             let i0 = Int(rowIndices[xBase])
@@ -390,13 +409,119 @@ public struct ILBMFile {
                             }
                         }
 
-                        // Tail: handle the last 1–7 pixels if width isn't a multiple of 8.
                         if remainder > 0 {
                             let xBase = fullBytes * 8
                             for plane in 0..<nP {
                                 var byte: UInt8 = 0
                                 for bit in 0..<remainder {
                                     if (Int(rowIndices[xBase + bit]) >> plane) & 1 != 0 {
+                                        byte |= UInt8(1 << (7 - bit))
+                                    }
+                                }
+                                dstPtr[rowBase + plane * bppr + fullBytes] = byte
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        progress?(1.0)
+        return out
+    }
+
+    /// 24-bit direct color path: pack raw RGB bytes into 24 bitplanes.
+    ///
+    /// Each pixel's 3 RGB bytes are combined into a 24-bit value:
+    ///   `pixel = R | (G << 8) | (B << 16)`
+    ///
+    /// Then bits are extracted identically to the indexed path — just with
+    /// a wider value (24 bits) and more planes (24 instead of 1–8).
+    /// Planes 0–7 carry Red, 8–15 Green, 16–23 Blue.
+    private func encodeBODYDirectColor(rgb: [UInt8], progress: (@Sendable (Double) -> Void)? = nil) -> Data {
+        precondition(nPlanes == 24)
+        precondition(rgb.count == width * height * 3)
+
+        if width <= 0 || height <= 0 {
+            progress?(1.0)
+            return Data()
+        }
+
+        let bytesPerPlaneRow = ((width + 15) / 16) * 2
+        let rowStride = nPlanes * bytesPerPlaneRow
+        let w = width
+        let h = height
+        let nP = nPlanes
+        let bppr = bytesPerPlaneRow
+
+        var out = Data(count: h * rowStride)
+        out.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            memset(dst, 0, h * rowStride)
+
+            rgb.withUnsafeBufferPointer { rgbBuf in
+                nonisolated(unsafe) let dstPtr = dst
+                guard let rgbBaseSafe = rgbBuf.baseAddress else { return }
+                nonisolated(unsafe) let rgbBase = rgbBaseSafe
+                let nThreads = max(1, min(h, ProcessInfo.processInfo.activeProcessorCount))
+
+                DispatchQueue.concurrentPerform(iterations: nThreads) { t in
+                    let yStart = t * h / nThreads
+                    let yEnd = (t + 1) * h / nThreads
+
+                    for y in yStart..<yEnd {
+                        let rowBase = y * nP * bppr
+                        // Each pixel is 3 bytes (R, G, B) in the rgb array.
+                        let rowRGB = rgbBase + y * w * 3
+                        let fullBytes = w / 8
+                        let remainder = w & 7
+
+                        // Main loop: process 8 pixels at a time.
+                        // Construct 24-bit values: R | (G << 8) | (B << 16),
+                        // then extract bits across all 24 planes.
+                        for xByte in 0..<fullBytes {
+                            let xBase = xByte * 8
+
+                            // Build 24-bit pixel values from R,G,B byte triplets.
+                            let off0 = xBase * 3
+                            let p0 = Int(rowRGB[off0]) | (Int(rowRGB[off0 + 1]) << 8) | (Int(rowRGB[off0 + 2]) << 16)
+                            let off1 = off0 + 3
+                            let p1 = Int(rowRGB[off1]) | (Int(rowRGB[off1 + 1]) << 8) | (Int(rowRGB[off1 + 2]) << 16)
+                            let off2 = off1 + 3
+                            let p2 = Int(rowRGB[off2]) | (Int(rowRGB[off2 + 1]) << 8) | (Int(rowRGB[off2 + 2]) << 16)
+                            let off3 = off2 + 3
+                            let p3 = Int(rowRGB[off3]) | (Int(rowRGB[off3 + 1]) << 8) | (Int(rowRGB[off3 + 2]) << 16)
+                            let off4 = off3 + 3
+                            let p4 = Int(rowRGB[off4]) | (Int(rowRGB[off4 + 1]) << 8) | (Int(rowRGB[off4 + 2]) << 16)
+                            let off5 = off4 + 3
+                            let p5 = Int(rowRGB[off5]) | (Int(rowRGB[off5 + 1]) << 8) | (Int(rowRGB[off5 + 2]) << 16)
+                            let off6 = off5 + 3
+                            let p6 = Int(rowRGB[off6]) | (Int(rowRGB[off6 + 1]) << 8) | (Int(rowRGB[off6 + 2]) << 16)
+                            let off7 = off6 + 3
+                            let p7 = Int(rowRGB[off7]) | (Int(rowRGB[off7 + 1]) << 8) | (Int(rowRGB[off7 + 2]) << 16)
+
+                            for plane in 0..<nP {
+                                var byte: UInt8 = 0
+                                byte |= UInt8((p0 >> plane) & 1) << 7
+                                byte |= UInt8((p1 >> plane) & 1) << 6
+                                byte |= UInt8((p2 >> plane) & 1) << 5
+                                byte |= UInt8((p3 >> plane) & 1) << 4
+                                byte |= UInt8((p4 >> plane) & 1) << 3
+                                byte |= UInt8((p5 >> plane) & 1) << 2
+                                byte |= UInt8((p6 >> plane) & 1) << 1
+                                byte |= UInt8((p7 >> plane) & 1)
+                                dstPtr[rowBase + plane * bppr + xByte] = byte
+                            }
+                        }
+
+                        // Tail: last 1–7 pixels.
+                        if remainder > 0 {
+                            let xBase = fullBytes * 8
+                            for plane in 0..<nP {
+                                var byte: UInt8 = 0
+                                for bit in 0..<remainder {
+                                    let off = (xBase + bit) * 3
+                                    let pv = Int(rowRGB[off]) | (Int(rowRGB[off + 1]) << 8) | (Int(rowRGB[off + 2]) << 16)
+                                    if (pv >> plane) & 1 != 0 {
                                         byte |= UInt8(1 << (7 - bit))
                                     }
                                 }
